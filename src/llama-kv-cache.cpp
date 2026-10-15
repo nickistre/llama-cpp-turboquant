@@ -2772,7 +2772,9 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
     // between tasks, after llama_synchronize, so no in-flight GPU write can race
     // the read. So the flat read sees the real, complete KV content.
 
-    GGML_UNUSED(flags);
+    if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && swa_type == LLAMA_SWA_TYPE_NONE) {
+        return;
+    }
 
     io.write(&n_stream, sizeof(n_stream));
 
@@ -2859,7 +2861,9 @@ const slot_info_vec_t *   sinfos_in) {
     // dirty-row bookkeeping, layer maps) plus bumps the generation counter that
     // keys the graph cache, so a restored state is consistent for the runtime.
 
-    GGML_UNUSED(flags);
+    if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && swa_type == LLAMA_SWA_TYPE_NONE) {
+        return;
+    }
 
     GGML_ASSERT(seq_id == -1 || (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()));
 
