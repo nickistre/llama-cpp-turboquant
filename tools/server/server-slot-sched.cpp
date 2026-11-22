@@ -92,20 +92,42 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         }
     }
 
-    // calculate checkpoints size to see if it will fit with the prompt
-    size_t checkpoints_size = 0;
-    for (const auto & ckpt : prompt.checkpoints) {
-        checkpoints_size += ckpt->size();
-    }
-
-    const size_t state_size_new = state_size_tgt + state_size_dft + checkpoints_size;
+    const size_t state_size_kv = state_size_tgt + state_size_dft;
 
     // skip over-limit entries to avoid disturbing the cache
-    if (limit_size > 0 && state_size_new > limit_size) {
+    if (limit_size > 0 && state_size_kv > limit_size) {
         SRV_WRN(" - prompt state size %.3f MiB exceeds cache size limit %.3f MiB, skipping\n",
-                state_size_new / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
+                state_size_kv / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
         return nullptr;
     }
+
+    // keep the newest checkpoints that fit with the state - they are the nearest to the cached tail,
+    // and a continuing prompt restores from the state alone, so an entry without the oldest ones
+    // is still better than no entry
+    size_t checkpoints_size    = 0;
+    size_t checkpoints_dropped = 0;
+    auto it_ckpt_first = prompt.checkpoints.end();
+    while (it_ckpt_first != prompt.checkpoints.begin()) {
+        const size_t ckpt_size = (*std::prev(it_ckpt_first))->size();
+        if (limit_size > 0 && state_size_kv + checkpoints_size + ckpt_size > limit_size) {
+            break;
+        }
+        checkpoints_size += ckpt_size;
+        --it_ckpt_first;
+    }
+
+    const size_t n_ckpt_kept = std::distance(it_ckpt_first, prompt.checkpoints.end());
+    if (n_ckpt_kept < prompt.checkpoints.size()) {
+        for (auto it = prompt.checkpoints.begin(); it != it_ckpt_first; ++it) {
+            checkpoints_dropped += (*it)->size();
+        }
+
+        SRV_WRN(" - prompt state size %.3f MiB exceeds cache size limit %.3f MiB, keeping the newest %zu of %zu checkpoints (%.3f MiB dropped)\n",
+                (state_size_kv + checkpoints_size + checkpoints_dropped) / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0),
+                n_ckpt_kept, prompt.checkpoints.size(), checkpoints_dropped / (1024.0 * 1024.0));
+    }
+
+    const size_t state_size_new = state_size_kv + checkpoints_size;
 
     // remove any cached prompts that are fully contained in the current prompt
     for (auto it = states.begin(); it != states.end();) {
@@ -152,7 +174,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     states.push_back({
         /*.prompt =*/ {
             /*.tokens      =*/ prompt.tokens.clone(),
-            /*.checkpoints =*/ prompt.checkpoints,
+            /*.checkpoints =*/ std::list<std::shared_ptr<const common_prompt_checkpoint>>(it_ckpt_first, prompt.checkpoints.end()),
             /*.lora        =*/ prompt.lora,
         },
         /*.data   =*/ {
