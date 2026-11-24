@@ -1900,6 +1900,33 @@ private:
         return nullptr;
     }
 
+    // save idle slots (except id_slot_keep) to the prompt cache; with a unified KV cache, also clear them
+    void cache_idle_slots(int32_t id_slot_keep = -1) {
+        if (!params_base.cache_idle_slots) {
+            return;
+        }
+
+        for (auto & slot : slots) {
+            if (slot.id != id_slot_keep && !slot.is_processing()) {
+                SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
+
+                const bool saved = slot.prompt_save(*prompt_cache);
+                if (saved) {
+                    SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
+                    prompt_cache->update();
+                }
+
+                if (params_base.kv_unified && saved) {
+                    // [TAG_IDLE_SLOT_CLEAR]
+                    // only clear when the state actually made it into the
+                    // prompt cache - a failed save means the cache cannot
+                    // hold it, and clearing would destroy the only copy
+                    slot.prompt_clear();
+                }
+            }
+        }
+    }
+
     server_slot * get_available_slot(const server_task & task) {
         server_slot * ret = nullptr;
 
@@ -2004,7 +2031,17 @@ private:
 
                 // try to restore a better-matching entry (also covers the case where the
                 // save failed transiently but an older entry still matches the new prompt)
-                const bool loaded = ret->prompt_load(*prompt_cache, task.tokens);
+                bool loaded = ret->prompt_load(*prompt_cache, task.tokens);
+
+                // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
+                // the cache entry is kept on failure, so free those slots and retry once
+                if (!loaded && params_base.kv_unified && params_base.cache_idle_slots) {
+                    cache_idle_slots(ret->id);
+
+                    SLT_INF(*ret, "%s", "retrying prompt restore after clearing idle slots\n");
+
+                    loaded = ret->prompt_load(*prompt_cache, task.tokens);
+                }
 
                 // clear only when the save actually put the state into the cache and
                 // nothing better matched. when the save failed (cannot serialize, budget
@@ -2884,27 +2921,7 @@ private:
                         break; // drop the task
                     }
 
-                    if (params_base.cache_idle_slots) {
-                        for (auto & slot : slots) {
-                            if (!slot.is_processing()) {
-                                SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
-
-                                const bool saved = slot.prompt_save(*prompt_cache);
-                                if (saved) {
-                                    SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
-                                    prompt_cache->update();
-                                }
-
-                                if (params_base.kv_unified && saved) {
-                                    // [TAG_IDLE_SLOT_CLEAR]
-                                    // only clear when the state actually made it into the
-                                    // prompt cache - a failed save means the cache cannot
-                                    // hold it, and clearing would destroy the only copy
-                                    slot.prompt_clear();
-                                }
-                            }
-                        }
-                    }
+                    cache_idle_slots();
                 } break;
             case SERVER_TASK_TYPE_CANCEL:
                 {
