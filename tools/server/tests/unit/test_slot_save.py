@@ -130,6 +130,57 @@ def test_slot_auto_save_restore(tmp_path):
     assert res.body["timings"]["prompt_n"] == 1  # only the last token is processed again
 
 
+def test_slot_auto_save_restore_per_slot(tmp_path):
+    global server
+    server.start()
+
+    prompts = {
+        0: "What is the capital of France?",
+        1: "What is the capital of Germany? Tell me a story about it.",
+    }
+    for id_slot, prompt in prompts.items():
+        res = server.make_request("POST", "/completion", data={"prompt": prompt, "id_slot": id_slot, "cache_prompt": True})
+        assert res.status_code == 200
+
+    server.stop()
+    assert sorted(f.name.rsplit(".", 1)[1] for f in tmp_path.iterdir() if not f.name.endswith(".ckpt")) == ["slot0", "slot1"]
+
+    # each slot gets its own state back
+    server.start()
+    for id_slot, prompt in prompts.items():
+        res = server.make_request("POST", "/completion", data={"prompt": prompt, "id_slot": id_slot, "cache_prompt": True})
+        assert res.status_code == 200
+        assert res.body["timings"]["prompt_n"] == 1
+
+
+def test_slot_auto_restore_legacy_file(tmp_path):
+    global server
+    server.start()
+
+    res = server.make_request("POST", "/completion", data={"prompt": "What is the capital of France?", "id_slot": 1, "cache_prompt": True})
+    assert res.status_code == 200
+
+    server.stop()
+
+    # turn the per-slot file into the shared file of an older build
+    slot_file = next(f for f in tmp_path.iterdir() if f.name.endswith(".slot1"))
+    legacy_file = tmp_path / slot_file.name.rsplit(".", 1)[0]
+    slot_file.rename(legacy_file)
+    for f in tmp_path.iterdir():
+        if f != legacy_file:
+            f.unlink()
+
+    # the legacy state goes to slot 0 only
+    server.start()
+    res = server.make_request("POST", "/completion", data={"prompt": "What is the capital of France?", "id_slot": 0, "cache_prompt": True})
+    assert res.status_code == 200
+    assert res.body["timings"]["prompt_n"] == 1
+
+    # the next save replaces the legacy file with per-slot files
+    server.stop()
+    assert not legacy_file.exists()
+
+
 #
 # Multimodal server (mmproj loaded) slot save/restore.
 #

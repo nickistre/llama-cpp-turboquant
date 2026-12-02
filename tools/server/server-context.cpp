@@ -2829,14 +2829,31 @@ private:
         return params_base.slot_save_path + model_stem + (mctx ? "-mtmd" : "");
     }
 
+    // one state file per slot - a shared file keeps only the last saved slot
+    std::string auto_slot_state_path(int id_slot) const {
+        return auto_slot_state_path() + ".slot" + std::to_string(id_slot);
+    }
+
+    static void auto_slot_state_remove(const std::string & filepath) {
+        std::error_code ec;
+        std::filesystem::remove(filepath, ec);
+        std::filesystem::remove(filepath + ".ckpt", ec);
+    }
+
     void auto_save_slots() {
         if (params_base.slot_save_path.empty()) {
             return;
         }
 
-        const std::string filepath = auto_slot_state_path();
+        // the old shared file of all slots is replaced by the per-slot files
+        auto_slot_state_remove(auto_slot_state_path());
 
         for (auto & slot : slots) {
+            const std::string filepath = auto_slot_state_path(slot.id);
+
+            // remove the file of the previous run, so an old state is never restored
+            auto_slot_state_remove(filepath);
+
             if (slot.prompt.tokens.has_media()) {
                 SRV_INF("auto-save: skipping slot %d (holds image/audio tokens)\n", slot.id);
                 continue;
@@ -2873,13 +2890,25 @@ private:
             return;
         }
 
-        const std::string filepath = auto_slot_state_path();
-
-        if (!std::filesystem::exists(filepath)) {
-            return;
+        bool any_slot_file = false;
+        for (const auto & slot : slots) {
+            any_slot_file = any_slot_file || std::filesystem::exists(auto_slot_state_path(slot.id));
         }
 
+        // a file of an older build holds one state for all slots: restore it into slot 0 only
+        const std::string legacy_path = auto_slot_state_path();
+        const bool use_legacy = !any_slot_file && std::filesystem::exists(legacy_path);
+
         for (auto & slot : slots) {
+            std::string filepath = auto_slot_state_path(slot.id);
+            if (use_legacy && slot.id == 0) {
+                filepath = legacy_path;
+            }
+
+            if (!std::filesystem::exists(filepath)) {
+                continue;
+            }
+
             llama_tokens tokens;
             tokens.resize(slot.n_ctx);
             size_t token_count = 0;
