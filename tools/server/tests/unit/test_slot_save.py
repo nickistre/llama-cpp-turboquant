@@ -5,11 +5,12 @@ import requests
 
 server = ServerPreset.tinyllama2()
 
+# each test gets an empty slot save dir: with --slot-save-path set, the server auto-saves its slots on exit and auto-restores them on start
 @pytest.fixture(autouse=True)
-def create_server():
+def create_server(tmp_path):
     global server
     server = ServerPreset.tinyllama2()
-    server.slot_save_path = "./tmp"
+    server.slot_save_path = str(tmp_path)
     server.temperature = 0.0
 
 
@@ -100,6 +101,35 @@ def test_slot_erase():
     assert res.body["timings"]["prompt_n"] == 21  # all tokens are processed
 
 
+def test_slot_auto_save_restore(tmp_path):
+    global server
+    server.start()
+
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "What is the capital of France?",
+        "id_slot": 1,
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    assert res.body["timings"]["prompt_n"] == 21  # all tokens are processed
+
+    # stop the server: it saves the slot state to the slot save dir
+    server.stop()
+    assert any(f.is_file() for f in tmp_path.iterdir())
+
+    # a new server with the same model and slot save dir restores the state
+    server.start()
+
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "What is the capital of France?",
+        "id_slot": 1,
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    assert match_regex("(Whiskers|Flana)+", res.body["content"])
+    assert res.body["timings"]["prompt_n"] == 1  # only the last token is processed again
+
+
 #
 # Multimodal server (mmproj loaded) slot save/restore.
 #
@@ -120,12 +150,12 @@ def _get_img_base64(url: str) -> str:
 
 
 @pytest.fixture
-def mmproj_server():
+def mmproj_server(tmp_path):
     # tinygemma3 is a small multimodal model: the mmproj is provided by the HF
     # registry API and auto-downloaded on first run.
     os.environ['LLAMA_MEDIA_MARKER'] = '<__media__>'
     mm_server = ServerPreset.tinygemma3()
-    mm_server.slot_save_path = "./tmp"
+    mm_server.slot_save_path = str(tmp_path)
     mm_server.temperature = 0.0
     return mm_server
 
