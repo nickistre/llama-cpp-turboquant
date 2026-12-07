@@ -268,6 +268,30 @@ struct server_batch {
     }
 };
 
+// a session parked by the decode-overflow policy: its output and stats so far, restored on resume
+struct server_task_park {
+    int32_t n_prompt_tokens = 0; // the prompt as the client sent it
+    int32_t n_tokens_saved  = 0; // tokens of the state that went to the prompt cache
+
+    common_chat_input generated;
+    llama_tokens      generated_tokens;
+    std::vector<completion_token_output> generated_token_probs;
+
+    size_t n_sent_text  = 0;
+    size_t last_nl_pos  = 0;
+    bool   has_new_line = false;
+    bool   truncated    = false;
+
+    server_slot_stats     stats;
+    std::vector<uint64_t> n_accepted_per_pos;
+
+    // the sampler, so the grammar, history and RNG continue where they stopped
+    common_sampler_ptr smpl;
+
+    // per-sequence state of the drafter (e.g. the MTP hidden row of the last token), it does not go to the prompt cache
+    std::vector<uint8_t> data_spec;
+};
+
 struct server_slot {
     int id;
 
@@ -352,7 +376,7 @@ struct server_slot {
 
     server_prompt prompt;
 
-    bool prompt_save(server_prompt_cache & prompt_cache) const {
+    bool prompt_save(server_prompt_cache & prompt_cache, bool * already_cached = nullptr) const {
         if (prompt.tokens.size() == 0) {
             return false;
         }
@@ -367,7 +391,7 @@ struct server_slot {
         SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
                 (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
 
-        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft);
+        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft, already_cached);
         if (cur == nullptr) {
             return false;
         }
@@ -1148,6 +1172,9 @@ private:
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
+    // tasks parked by the decode-overflow policy, waiting in the deferred queue
+    std::unordered_set<int> parked_task_ids;
+
     server_metrics metrics;
 
     // queued prompt stats - llama_decode() is async, so the timing is only valid after a sync
@@ -1709,6 +1736,35 @@ private:
             }
         }
 
+        // the policy parks sessions in the prompt cache, to free cells of a unified KV pool
+        if (params_base.decode_overflow_policy != COMMON_DECODE_OVERFLOW_POLICY_OFF) {
+            const auto & spec_types = params_base.speculative.types;
+            const bool has_spec_rs_other = std::any_of(spec_types.begin(), spec_types.end(), [](auto t) {
+                return t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3  ||
+                       t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
+                       t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
+                       t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
+                       t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
+            });
+
+            const char * reason = nullptr;
+            if (!params_base.kv_unified) {
+                reason = "requires --kv-unified";
+            } else if (params_base.cache_ram_mib == 0) {
+                reason = "requires --cache-ram";
+            } else if (has_spec_rs_other) {
+                // MTP carries its drafter state with the park, these drafters are not tested with it
+                reason = "is not supported with EAGLE3, DFlash or DSpark speculative decoding";
+            }
+
+            if (reason) {
+                SRV_WRN("--decode-overflow-policy %s, disabling\n", reason);
+                params_base.decode_overflow_policy = COMMON_DECODE_OVERFLOW_POLICY_OFF;
+            } else {
+                SRV_DBG("%s", "__TEST_TAG_DECODE_OVERFLOW_POLICY_ENABLED__\n");
+            }
+        }
+
         {
             const std::string & cfg = params_base.ui_config_json;
             if (!cfg.empty()) {
@@ -1861,7 +1917,8 @@ private:
     }
 
     // call only when the task is sure to launch on the slot
-    void update_prompt_cache(server_slot & slot, const server_task & task) {
+    // returns false when the restore must wait for a busy slot to release its cells, the caller defers the task
+    bool update_prompt_cache(server_slot & slot, const server_task & task) {
         SRV_TRC("%s", "updating prompt cache\n");
 
         const int64_t t_start = ggml_time_us();
@@ -1870,7 +1927,8 @@ private:
 
         const auto lora = get_task_lora(task);
 
-        if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+        bool loaded = slot.prompt_load(*prompt_cache, task.tokens, lora);
+        if (!loaded) {
             slot.prompt_clear();
 
             // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
@@ -1880,7 +1938,8 @@ private:
 
                 SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
 
-                if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+                loaded = slot.prompt_load(*prompt_cache, task.tokens, lora);
+                if (!loaded) {
                     slot.prompt_clear();
                 }
             }
@@ -1889,6 +1948,58 @@ private:
         prompt_cache->update();
 
         SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
+
+        // the busy slots hold the cells, wait for one to be released instead of processing the whole prompt again
+        if (!loaded && params_base.kv_unified && n_slots_processing() > 0) {
+            SLT_WRN(slot, "%s", "prompt restore failed, deferring task until a slot is released\n");
+            return false;
+        }
+
+        return true;
+    }
+
+    int n_slots_processing() const {
+        int res = 0;
+        for (const auto & slot : slots) {
+            res += slot.is_processing();
+        }
+
+        return res;
+    }
+
+    // free cells of the unified KV pool, from the KV extents of the slots
+    // idle slots do not count when they go to the prompt cache on the next launch
+    int64_t n_ctx_free() const {
+        int64_t n_used = 0;
+        for (const auto & slot : slots) {
+            if (!slot.is_processing() && params_base.cache_idle_slots) {
+                continue;
+            }
+            n_used += (int64_t) slot.prompt.tokens.size_up_to_pos(llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) + 1);
+        }
+
+        return (int64_t) n_ctx - n_used;
+    }
+
+    // with the decode-overflow policy, hold back a task when the unified KV pool cannot hold it plus the reserve
+    // parked sessions resume before new tasks start
+    bool decode_overflow_blocks(const server_task & task) const {
+        if (params_base.decode_overflow_policy == COMMON_DECODE_OVERFLOW_POLICY_OFF) {
+            return false;
+        }
+
+        if (!task.park && !parked_task_ids.empty() && n_slots_processing() > 0) {
+            return true;
+        }
+
+        const bool has_reserve = params_base.decode_overflow_reserve != -1;
+        if (!has_reserve && !task.park) {
+            return false;
+        }
+
+        const int32_t n_reserve = has_reserve ? params_base.decode_overflow_reserve : 1;
+
+        return n_ctx_free() - (int64_t) task.tokens.size() <= n_reserve;
     }
 
     // return true if at least one slot has been cleared
@@ -2052,7 +2163,11 @@ private:
         // initialize samplers
         if (task.need_sampling()) {
             try {
-                slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
+                if (task.park && task.park->smpl) {
+                    slot.smpl = std::move(task.park->smpl);
+                } else {
+                    slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
+                }
             } catch (std::exception & e) {
                 std::string err_msg = std::string("Failed to initialize samplers: ") + e.what();
                 send_error(task, err_msg, ERROR_TYPE_INVALID_REQUEST);
@@ -2363,7 +2478,7 @@ private:
         }
 
         res->n_decoded             = slot.stats.n_gen;
-        res->n_prompt_tokens       = slot.task->n_tokens();
+        res->n_prompt_tokens       = slot.task->park ? slot.task->park->n_prompt_tokens : slot.task->n_tokens();
         res->n_prompt_tokens_cache = slot.stats.n_prompt_cached;
         res->post_sampling_probs   = slot.task->params.post_sampling_probs;
 
@@ -2419,12 +2534,19 @@ private:
             res->tokens      = std::move(slot.generated_tokens);
         }
         res->stats           = slot.stats;
-        res->prompt          = slot.task->tokens.detokenize(ctx_tgt, true);
+        if (slot.task->park) {
+            // echo the client prompt, not the prompt plus the output a parked session resumed from
+            server_tokens prompt_orig = slot.task->tokens.clone();
+            prompt_orig.keep_first(slot.task->park->n_prompt_tokens);
+            res->prompt = prompt_orig.detokenize(ctx_tgt, true);
+        } else {
+            res->prompt = slot.task->tokens.detokenize(ctx_tgt, true);
+        }
         res->response_fields = std::move(slot.task->params.response_fields);
 
         res->truncated             = slot.truncated;
         res->n_decoded             = slot.stats.n_gen;
-        res->n_prompt_tokens       = slot.task->n_tokens();
+        res->n_prompt_tokens       = slot.task->park ? slot.task->park->n_prompt_tokens : slot.task->n_tokens();
         res->n_prompt_tokens_cache = slot.stats.n_prompt_cached;
         res->n_tokens_cached       = slot.prompt.n_tokens();
         res->has_new_line          = slot.has_new_line;
@@ -3026,6 +3148,28 @@ private:
 
                     const int id_task = task.id;
 
+                    if (decode_overflow_blocks(task)) {
+                        // a release pops the task again
+                        if (n_slots_processing() > 0) {
+                            SRV_DBG("decode-overflow policy: no room in the KV pool, defer task, id_task = %d\n", id_task);
+                            queue_tasks.defer(std::move(task));
+                            break;
+                        }
+
+                        // with every slot idle no release will pop the task again: save the idle slots to the prompt cache and retry
+                        cache_idle_slots();
+
+                        if (decode_overflow_blocks(task)) {
+                            SRV_WRN("task id = %d, decode-overflow policy: no room even after clearing idle slots, failing the task\n", id_task);
+                            send_error(task, string_format("the unified KV cache (%d cells) cannot hold this session (%d tokens) plus the decode-overflow reserve",
+                                    (int) n_ctx, (int) task.tokens.size()), ERROR_TYPE_SERVER);
+                            if (parked_task_ids.erase(id_task)) {
+                                SRV_DBG("%s", "__TEST_TAG_DECODE_OVERFLOW_PARK_FAILED__\n");
+                            }
+                            break; // drop the task
+                        }
+                    }
+
                     const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
 
                     server_slot * slot = plan.id_slot == -1 ? nullptr : get_slot_by_id(plan.id_slot);
@@ -3060,19 +3204,36 @@ private:
                         }
                     }
 
-                    // the task is not deferred past this point
-                    if (plan.update_cache && prompt_cache) {
-                        update_prompt_cache(*slot, task);
+                    // a parked session resumes from the prompt cache
+                    if ((plan.update_cache || task.park) && prompt_cache) {
+                        if (!update_prompt_cache(*slot, task)) {
+                            queue_tasks.defer(std::move(task));
+                            break;
+                        }
                     }
 
+                    // the task is not deferred past this point
                     if (task.is_parent()) {
                         if (!launch_slots_with_parent_task(*slot, child_slots, std::move(task))) {
                             SRV_ERR("failed to launch slot with parent task, id_task = %d\n", id_task);
                             break; // drop the task
                         }
-                    } else if (!launch_slot_with_task(*slot, std::move(task))) {
-                        SRV_ERR("failed to launch slot with task, id_task = %d\n", id_task);
-                        break; // drop the task
+                    } else {
+                        const bool parked = task.park != nullptr;
+
+                        if (!launch_slot_with_task(*slot, std::move(task))) {
+                            SRV_ERR("failed to launch slot with task, id_task = %d\n", id_task);
+                            parked_task_ids.erase(id_task);
+                            break; // drop the task
+                        }
+
+                        if (parked) {
+                            SLT_DBG(*slot, "%s", "__TEST_TAG_DECODE_OVERFLOW_RESUME__\n");
+                            parked_task_ids.erase(id_task);
+
+                            // tasks held back for this session can try again
+                            queue_tasks.pop_deferred_task(-1);
+                        }
                     }
 
                     cache_idle_slots();
@@ -3085,6 +3246,10 @@ private:
                             slot.release();
                             break;
                         }
+                    }
+                    // a parked task is not on a slot
+                    if (parked_task_ids.erase(task.id_target)) {
+                        SRV_DBG("%s", "__TEST_TAG_DECODE_OVERFLOW_PARK_CANCELLED__\n");
                     }
                 } break;
             case SERVER_TASK_TYPE_CONTROL:
@@ -4302,8 +4467,15 @@ private:
 
                         slot.prompt.tokens.keep_first(n_past);
 
+                        // the drafter continues from its state at the park, when the whole saved state is reused
+                        if (slot.task->park && spec && n_past == slot.task->park->n_tokens_saved && !slot.task->park->data_spec.empty()) {
+                            common_speculative_set_state(spec.get(), slot.id, slot.task->park->data_spec);
+                            SLT_DBG(slot, "%s", "__TEST_TAG_DECODE_OVERFLOW_SPEC_STATE__\n");
+                        }
+
                         // this is to signal the client that the request has started processing
-                        if (slot.task->params.stream) {
+                        // a resumed parked session already did this at its first launch
+                        if (slot.task->params.stream && !slot.task->park) {
                             if (slot.task->params.return_progress) {
                                 // send initial 0% progress update if needed
                                 send_partial_response(slot, {}, true);
@@ -4534,7 +4706,10 @@ private:
                         slot.stats.n_gen = 0;
                         slot.i_batch     = batch.size() - 1;
 
-                        slot.init_sampler();
+                        // the sampler of a parked session came with the task and already matches the prompt
+                        if (!slot.task->park) {
+                            slot.init_sampler();
+                        }
                     } else {
                         // skip ordinary mid-prompt checkpoints, unless the batch starts a user
                         // message or we are near the end of the prompt
@@ -4632,6 +4807,245 @@ private:
         return true;
     }
 
+    // index of the first batch entry of the slot, -1 if it has none
+    static int32_t slot_batch_start(const server_slot & slot) {
+        return slot.spec_i_batch.empty() ? slot.i_batch : slot.spec_i_batch[0];
+    }
+
+    // post_decode() needs every draft of the batch inside the sub-batch, so a smaller sub-batch that leaves a draft out fails
+    bool halving_drops_draft(int32_t off, int32_t n_batch) const {
+        const int32_t end = off + std::max(1, n_batch / 2);
+        for (const auto & slot : slots) {
+            if (!slot.spec_i_batch.empty() && slot.spec_i_batch.back() >= end) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    // can the slot be parked to free its cells, when decode runs out of them at batch offset off
+    bool can_park_on_overflow(const server_slot & slot, int32_t off) const {
+        // the resume loads the prompt cache, which only completion tasks use
+        if (slot.state != SLOT_STATE_GENERATING || !slot.task || slot.task->type != SERVER_TASK_TYPE_COMPLETION || !slot.smpl) {
+            return false;
+        }
+
+        // entries before off are decoded and sampled already, so the slot holds a sent token that is not in its prompt yet
+        if (slot_batch_start(slot) < off) {
+            return false;
+        }
+
+        // the prompt cache cannot hold image/audio chunks, a text-only session on a multimodal model parks like any other
+        if (slot.task->is_child() || slot.prompt.tokens.has_media()) {
+            return false;
+        }
+
+        // never split a session from its children
+        for (const auto & other : slots) {
+            if (other.task && other.task->id_parent == slot.task->id) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    // pick the session to park per --decode-overflow-policy
+    // ties go to the larger KV extent, then to the older task
+    server_slot * get_overflow_victim(int32_t off) {
+        // parking must leave at least one other session running
+        if (n_slots_processing() < 2 || batch.has_embd()) {
+            return nullptr;
+        }
+
+        server_slot * victim = nullptr;
+        size_t  victim_extent = 0;
+        int64_t victim_metric = 0;
+
+        for (auto & slot : slots) {
+            if (!can_park_on_overflow(slot, off)) {
+                continue;
+            }
+
+            const size_t extent = slot.prompt.tokens.size_up_to_pos(llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) + 1);
+
+            int64_t metric;
+            switch (params_base.decode_overflow_policy) {
+                case COMMON_DECODE_OVERFLOW_POLICY_LARGEST:
+                    metric = (int64_t) extent;
+                    break;
+                case COMMON_DECODE_OVERFLOW_POLICY_LEAST_OUTPUT:
+                    metric = -(int64_t) slot.stats.n_gen;
+                    break;
+                default: // newest
+                    metric = slot.task->id;
+                    break;
+            }
+
+            const bool better = victim == nullptr ||
+                metric > victim_metric ||
+                (metric == victim_metric && (extent > victim_extent ||
+                    (extent == victim_extent && slot.task->id < victim->task->id)));
+
+            if (better) {
+                victim        = &slot;
+                victim_extent = extent;
+                victim_metric = metric;
+            }
+        }
+
+        return victim;
+    }
+
+    // remove the entries of the parked slot at or after off from the batch, and shift the batch indices of the other slots
+    void prune_batch_after_park(const server_slot & victim, int32_t off) {
+        std::vector<int32_t> new_idx;
+        new_idx.reserve(batch.tokens.size());
+
+        int32_t n_new = 0;
+        for (int32_t i = 0; i < batch.size(); i++) {
+            new_idx.push_back(i >= off && batch.tokens[i].id_slot == victim.id ? -1 : n_new++);
+        }
+
+        for (auto & slot : slots) {
+            if (slot.id == victim.id) {
+                continue;
+            }
+            if (slot.i_batch >= 0 && slot.i_batch < (int32_t) new_idx.size()) {
+                slot.i_batch = new_idx[slot.i_batch];
+            }
+            for (auto & i : slot.spec_i_batch) {
+                if (i >= 0 && i < (int32_t) new_idx.size()) {
+                    i = new_idx[i];
+                }
+            }
+        }
+
+        int32_t j = 0;
+        for (int32_t i = 0; i < (int32_t) new_idx.size(); i++) {
+            if (new_idx[i] >= 0) {
+                batch.tokens[j++] = batch.tokens[i];
+            }
+        }
+        batch.tokens.resize(j);
+    }
+
+    // park a session at a decode failure: roll back its undecoded tokens, save its state to the prompt cache
+    // and defer it, so it resumes from the cache when the pool has room again
+    bool park_on_overflow(server_slot & slot, int32_t off) {
+        const size_t extent = slot.prompt.tokens.size_up_to_pos(llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) + 1);
+        const size_t n_tail = slot.prompt.tokens.size() - extent;
+
+        // the tail can only be the failed sampled token and the draft
+        if (n_tail > 1 + slot.spec_draft.size()) {
+            SLT_WRN(slot, "unexpected tail of %zu tokens, skipping park\n", n_tail);
+            return false;
+        }
+
+        // indexed reads, get_tokens() asserts on a multimodal model; the tail is text tokens
+        llama_tokens tail;
+        for (size_t i = extent; i < slot.prompt.tokens.size(); i++) {
+            tail.push_back(slot.prompt.tokens[i]);
+        }
+
+        slot.prompt.tokens.keep_first(extent);
+        slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+
+        bool already_cached = false;
+        if (!slot.prompt_save(*prompt_cache, &already_cached) && !already_cached) {
+            SLT_WRN(slot, "%s", "cannot save the state to the prompt cache, skipping park\n");
+            slot.prompt.tokens.insert(tail);
+            return false;
+        }
+
+        prompt_cache->update();
+
+        const auto & task_cur = *slot.task;
+
+        server_task task(task_cur.type);
+        task.id      = task_cur.id;
+        task.index   = task_cur.index;
+        task.id_slot = task_cur.id_slot;
+        task.params  = task_cur.params;
+        task.tokens  = slot.prompt.tokens.clone();
+
+        // the sampled token was sent to the client already, so it stays as context and is not generated again
+        // the draft was never accepted
+        if (n_tail > slot.spec_draft.size()) {
+            task.tokens.push_back(tail[0]);
+        }
+
+        auto park = std::make_shared<server_task_park>();
+
+        park->n_prompt_tokens = task_cur.park ? task_cur.park->n_prompt_tokens : task_cur.n_tokens();
+        park->n_tokens_saved  = (int32_t) extent;
+
+        park->generated             = std::move(slot.generated);
+        park->generated_tokens      = std::move(slot.generated_tokens);
+        park->generated_token_probs = std::move(slot.generated_token_probs);
+        park->n_sent_text           = slot.n_sent_text;
+        park->last_nl_pos           = slot.last_nl_pos;
+        park->has_new_line          = slot.has_new_line;
+        park->truncated             = slot.truncated;
+
+        // the stats go with the task, so the release below does not count them in the metrics
+        park->stats              = slot.stats;
+        park->n_accepted_per_pos = std::move(slot.n_accepted_per_pos);
+        slot.stats = {};
+
+        park->smpl = std::move(slot.smpl);
+
+        if (spec) {
+            common_speculative_get_state(spec.get(), slot.id, park->data_spec);
+        }
+
+        task.park = std::move(park);
+
+        SLT_INF(slot, "decode-overflow policy: parking task %d, n_tokens = %zu, n_gen = %d\n", task.id, task.tokens.size(), (int) task.park->stats.n_gen);
+
+        parked_task_ids.insert(task.id);
+
+        prune_batch_after_park(slot, off);
+
+        slot.i_batch = -1;
+        slot.spec_i_batch.clear();
+        slot.spec_draft.clear();
+        slot.spec_draft_q.clear();
+
+        // release before the defer: the release pops a deferred task, which must not be this one
+        slot.release();
+
+        queue_tasks.defer(std::move(task));
+
+        // the state is in the prompt cache, return the cells to the pool
+        slot.prompt_clear();
+
+        SLT_DBG(slot, "%s", "__TEST_TAG_DECODE_OVERFLOW_PARK__\n");
+
+        return true;
+    }
+
+    // continue a resumed parked session from its output and stats before the park
+    void slot_park_restore(server_slot & slot) {
+        const auto & park = *slot.task->park;
+
+        slot.generated             = park.generated;
+        slot.generated_tokens      = park.generated_tokens;
+        slot.generated_token_probs = park.generated_token_probs;
+        slot.n_sent_text           = park.n_sent_text;
+        slot.last_nl_pos           = park.last_nl_pos;
+        slot.has_new_line          = park.has_new_line;
+        slot.truncated             = park.truncated;
+
+        // the re-evaluated tail is not prompt work of the client, and the park wait counts as generation time
+        slot.stats              = park.stats;
+        slot.n_accepted_per_pos = park.n_accepted_per_pos;
+
+        slot.t_print_last = ggml_time_us();
+        slot.n_gen_last   = (int32_t) slot.stats.n_gen;
+    }
+
     // returns true = success ; false = retry with smaller batch size
     // throw std::runtime_error on fatal error
     bool decode(int32_t & n_batch, int32_t off) {
@@ -4676,6 +5090,22 @@ private:
         });
 
         if (ret != 0) {
+            // instead of failing all sessions, park one to free its cells and retry the same chunk
+            // with drafts in the batch, park before a smaller sub-batch leaves one of them out
+            if (ret == 1 && params_base.decode_overflow_policy != COMMON_DECODE_OVERFLOW_POLICY_OFF) {
+                const bool drops_draft = halving_drops_draft(off, n_batch);
+                if (n_batch == 1 || drops_draft) {
+                    if (drops_draft && try_clear_idle_slots()) {
+                        return false;
+                    }
+
+                    server_slot * victim = get_overflow_victim(off);
+                    if (victim && park_on_overflow(*victim, off)) {
+                        return false;
+                    }
+                }
+            }
+
             {
                 std::string err;
 
@@ -4797,7 +5227,7 @@ private:
         iterate(slots, [&](server_slot & slot) {
             // optionally send prompt processing progress
             if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT) {
-                if (slot.task->params.stream && slot.task->params.return_progress) {
+                if (slot.task->params.stream && slot.task->params.return_progress && !slot.task->park) {
                     send_partial_response(slot, {}, true);
                 }
             }
@@ -4837,6 +5267,10 @@ private:
 
                 if (slot.can_speculate()) {
                     common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
+                }
+
+                if (slot.task->park) {
+                    slot_park_restore(slot);
                 }
             } else if (slot.state != SLOT_STATE_GENERATING) {
                 return;
