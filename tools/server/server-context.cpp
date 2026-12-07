@@ -2993,6 +2993,116 @@ private:
         return n_read;
     }
 
+    // auto-save/restore slot state across process restarts (llama-swap model swap, host reboot), so a
+    // returning conversation does not need a full re-prefill. needs --slot-save-path, no-op otherwise.
+    // uses the same file format as /slots save/restore: state, checkpoint appendix, draft state.
+    //
+    // the file name comes from the model path stem, which llama-swap entries can share (a text entry and
+    // its vision twin on one GGUF), so add "-mtmd" when an mtmd context is loaded
+    std::string auto_slot_state_path() const {
+        const std::string model_stem = std::filesystem::path(params_base.model.path).stem().string();
+        return params_base.slot_save_path + model_stem + (mctx ? "-mtmd" : "");
+    }
+
+    // one state file per slot - a shared file keeps only the last saved slot
+    std::string auto_slot_state_path(int id_slot) const {
+        return auto_slot_state_path() + ".slot" + std::to_string(id_slot);
+    }
+
+    void auto_save_slots() {
+        if (params_base.slot_save_path.empty() || ctx_tgt == nullptr) {
+            return;
+        }
+
+        for (auto & slot : slots) {
+            const std::string filepath = auto_slot_state_path(slot.id);
+
+            // remove the file of the previous run, so an old state is never restored
+            std::error_code ec;
+            std::filesystem::remove(filepath, ec);
+
+            if (slot.prompt.tokens.empty()) {
+                continue;
+            }
+
+            std::vector<char> packed;
+            try {
+                packed = slot.prompt.tokens.serialize();
+            } catch (const std::exception & err) {
+                SLT_WRN(slot, "auto-save: cannot serialize the prompt: %s\n", err.what());
+                continue;
+            }
+
+            GGML_ASSERT(packed.size() % sizeof(llama_token) == 0);
+            const size_t nwrite = llama_state_seq_save_file(
+                ctx_tgt, filepath.c_str(), slot.id,
+                reinterpret_cast<const llama_token *>(packed.data()), packed.size() / sizeof(llama_token));
+
+            size_t nwrite_ckpt = 0;
+            size_t nwrite_dft  = 0;
+            if (nwrite == 0 || !save_slot_checkpoints(filepath, slot, nwrite_ckpt) || !save_slot_draft(filepath, slot, nwrite_dft)) {
+                SLT_WRN(slot, "auto-save: failed to write '%s'\n", filepath.c_str());
+                std::filesystem::remove(filepath, ec);
+                continue;
+            }
+
+            SLT_INF(slot, "auto-saved %zu tokens (%.1f MiB) to '%s'\n",
+                    slot.prompt.tokens.size(), (float) (nwrite + nwrite_ckpt + nwrite_dft) / 1024 / 1024, filepath.c_str());
+        }
+    }
+
+    // runs once after model load, before any task, so every slot is idle and empty
+    void auto_restore_slots() {
+        if (params_base.slot_save_path.empty() || ctx_tgt == nullptr) {
+            return;
+        }
+
+        for (auto & slot : slots) {
+            const std::string filepath = auto_slot_state_path(slot.id);
+            if (!std::filesystem::exists(filepath)) {
+                continue;
+            }
+
+            size_t nread = 0;
+            try {
+                size_t n_packed = 0;
+                llama_tokens packed;
+                nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot.id, nullptr, 0, &n_packed);
+                if (nread != 0) {
+                    packed.resize(std::max<size_t>(1, n_packed));
+                    nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot.id, packed.data(), packed.size(), &n_packed);
+                }
+                if (nread == 0) {
+                    throw std::runtime_error("no space in the KV cache or invalid state file");
+                }
+                packed.resize(n_packed);
+
+                server_tokens restored = server_tokens::deserialize(packed, mctx != nullptr);
+
+                if (restored.size() > (size_t) slot.n_ctx) {
+                    throw std::runtime_error("restored prompt does not fit in the slot context");
+                }
+                if (!restored.validate(ctx_tgt)) {
+                    throw std::runtime_error("invalid tokens in state file");
+                }
+
+                slot.prompt.clear();
+                slot.prompt.tokens = std::move(restored);
+            } catch (const std::exception & err) {
+                slot.prompt_clear();
+                SLT_WRN(slot, "auto-restore from '%s' failed: %s\n", filepath.c_str(), err.what());
+                continue;
+            }
+
+            // nread is the end offset of the llama state payload within the file
+            const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, slot);
+            const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, slot);
+
+            SLT_INF(slot, "auto-restored %zu tokens (%.1f MiB) from '%s'\n",
+                    slot.prompt.tokens.size(), (float) (nread + nread_ckpt + nread_dft) / 1024 / 1024, filepath.c_str());
+        }
+    }
+
     // returns false to decline the task, it is offered again after the decode is done
     bool process_single_task(server_task && task, bool is_yielding) {
         // while yielding, an encode / decode is running and only reading the server state is safe
@@ -5187,6 +5297,14 @@ void server_context::start_loop() {
 void server_context::terminate() {
     impl->queue_tasks.terminate();
     impl->queue_results.terminate();
+}
+
+void server_context::auto_save_slots() {
+    impl->auto_save_slots();
+}
+
+void server_context::auto_restore_slots() {
+    impl->auto_restore_slots();
 }
 
 llama_context * server_context::get_llama_context() const {

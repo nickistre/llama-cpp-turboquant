@@ -804,6 +804,9 @@ static int server_run_instance(common_params & params, server_role & role, commo
 
     SRV_INF("%s", "model loaded\n");
 
+    // restore the slot state a previous instance of this model saved on exit
+    ctx_server.auto_restore_slots();
+
     json info = routes.get_model_info();
     json memory;
     if (const auto * ll_ctx = ctx_server.get_llama_context()) {
@@ -851,6 +854,9 @@ static int server_run_instance(common_params & params, server_role & role, commo
 
     // this call blocks the main thread until queue_tasks.terminate() is called
     ctx_server.start_loop();
+
+    // save the slot state for the next instance of this model
+    ctx_server.auto_save_slots();
 
     clean_up();
     ctx_http.join();

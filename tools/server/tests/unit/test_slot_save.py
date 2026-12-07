@@ -9,6 +9,7 @@ STATE_FILE_HEADER_SIZE = 12
 
 server = ServerPreset.tinyllama2()
 
+# each test gets an empty slot save dir: with --slot-save-path set, the server auto-saves its slots on exit and auto-restores them on start
 @pytest.fixture(autouse=True)
 def create_server(tmp_path):
     global server
@@ -210,6 +211,58 @@ def test_slot_erase():
     assert res.body["timings"]["prompt_n"] == 21  # all tokens are processed
 
 
+def test_slot_auto_save_restore(tmp_path):
+    global server
+    server.start()
+
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "What is the capital of France?",
+        "id_slot": 1,
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    assert res.body["timings"]["prompt_n"] == 21  # all tokens are processed
+
+    # stop the server: it saves the slot state to the slot save dir
+    server.stop()
+    assert any(f.is_file() for f in tmp_path.iterdir())
+
+    # a new server with the same model and slot save dir restores the state
+    server.start()
+
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "What is the capital of France?",
+        "id_slot": 1,
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    assert match_regex("(Whiskers|Flana)+", res.body["content"])
+    assert res.body["timings"]["prompt_n"] == 1  # only the last token is processed again
+
+
+def test_slot_auto_save_restore_per_slot(tmp_path):
+    global server
+    server.start()
+
+    prompts = {
+        0: "What is the capital of France?",
+        1: "What is the capital of Germany? Tell me a story about it.",
+    }
+    for id_slot, prompt in prompts.items():
+        res = server.make_request("POST", "/completion", data={"prompt": prompt, "id_slot": id_slot, "cache_prompt": True})
+        assert res.status_code == 200
+
+    server.stop()
+    assert sorted(f.name.rsplit(".", 1)[1] for f in tmp_path.iterdir()) == ["slot0", "slot1"]
+
+    # each slot gets its own state back
+    server.start()
+    for id_slot, prompt in prompts.items():
+        res = server.make_request("POST", "/completion", data={"prompt": prompt, "id_slot": id_slot, "cache_prompt": True})
+        assert res.status_code == 200
+        assert res.body["timings"]["prompt_n"] == 1
+
+
 #
 # Multimodal server (mmproj loaded) slot save/restore.
 #
@@ -228,11 +281,11 @@ def _get_img_base64(url: str) -> str:
 
 
 @pytest.fixture
-def mmproj_server():
+def mmproj_server(tmp_path):
     # tinygemma3 is a small multimodal model: the mmproj is provided by the HF registry API and auto-downloaded on first run.
     os.environ['LLAMA_MEDIA_MARKER'] = '<__media__>'
     mm_server = ServerPreset.tinygemma3()
-    mm_server.slot_save_path = "./tmp"
+    mm_server.slot_save_path = str(tmp_path)
     mm_server.temperature = 0.0
     return mm_server
 
@@ -468,6 +521,43 @@ def test_slot_save_restore_with_image_across_restart(mmproj_server):
     assert res.body["content"] == content
 
 
+def test_slot_auto_save_restore_with_image(mmproj_server):
+    server = mmproj_server
+    server.swa_full = True
+    server.start()
+
+    prompt_cat = {
+        "prompt_string": "What is this: <__media__>\n",
+        "multimodal_data": [_get_img_base64(IMG_URL_CAT)],
+    }
+    res = server.make_request("POST", "/completions", data={
+        "temperature": 0.0,
+        "top_k": 1,
+        "id_slot": 0,
+        "cache_prompt": True,
+        "prompt": prompt_cat,
+    })
+    assert res.status_code == 200
+    content = res.body["content"]
+    prompt_n_full = res.body["timings"]["prompt_n"]
+
+    # the image slot is saved on exit and restored on start, no /slots calls
+    server.stop()
+    server.start()
+
+    res = server.make_request("POST", "/completions", data={
+        "temperature": 0.0,
+        "top_k": 1,
+        "id_slot": 0,
+        "cache_prompt": True,
+        "prompt": prompt_cat,
+    })
+    assert res.status_code == 200
+    assert res.body["timings"]["cache_n"] == prompt_n_full - 1
+    assert res.body["timings"]["prompt_n"] == 1
+    assert res.body["content"] == content
+
+
 def test_slot_save_restore_image_payload_larger_than_context(mmproj_server):
     server = mmproj_server
     server.swa_full = True
@@ -601,9 +691,9 @@ def test_slot_restore_media_file_without_mmproj(mmproj_server):
 
 
 @pytest.fixture
-def swa_server():
+def swa_server(tmp_path):
     swa = ServerPreset.tinygemma3()
-    swa.slot_save_path = "./tmp"
+    swa.slot_save_path = str(tmp_path)
     swa.temperature = 0.0
     swa.cache_ram = 0
     # Keep the first prompt checkpoint before the divergence point.
@@ -666,6 +756,52 @@ def test_slot_restore_preserves_context_checkpoints(swa_server, filename):
     })
     assert res.status_code == 200
     assert res.body["n_read"] == os.path.getsize(ckpt_file)
+
+    res = server.make_request("POST", "/completion", data={
+        "prompt": base + "But the second ending was different and sad.",
+        "id_slot": 1,
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    assert res.body["timings"]["prompt_n"] == n_live
+
+
+def test_slot_auto_save_restore_preserves_context_checkpoints(swa_server):
+    server = swa_server
+    server.start()
+
+    base = "The quick brown fox jumps over the lazy dog. " * 20
+
+    res = server.make_request("POST", "/completion", data={
+        "prompt": base + "The first ending of this story is a happy one.",
+        "id_slot": 1,
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    n_full = res.body["timings"]["prompt_n"]
+
+    res = server.make_request("POST", "/completion", data={
+        "prompt": base + "But the second ending was different and sad.",
+        "id_slot": 1,
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    n_live = res.body["timings"]["prompt_n"]
+    assert n_live < n_full
+
+    res = server.make_request("POST", "/slots/1?action=erase")
+    assert res.status_code == 200
+
+    res = server.make_request("POST", "/completion", data={
+        "prompt": base + "The first ending of this story is a happy one.",
+        "id_slot": 1,
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+
+    # the checkpoints survive the restart, so a diverging prompt rolls back instead of a full re-prefill
+    server.stop()
+    server.start()
 
     res = server.make_request("POST", "/completion", data={
         "prompt": base + "But the second ending was different and sad.",
