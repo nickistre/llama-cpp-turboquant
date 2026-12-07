@@ -78,6 +78,11 @@ struct server_context {
     // terminate main loop (will unblock start_loop), readers waiting for a result get an error
     void terminate();
 
+    // auto-save/restore slot state across process restarts (model swap, host reboot)
+    // needs --slot-save-path, no-op otherwise
+    void auto_save_slots();
+    void auto_restore_slots();
+
     // get the underlaying llama_context, can return nullptr if sleeping
     // not thread-safe, should only be used from the main thread
     llama_context * get_llama_context() const;
