@@ -1192,6 +1192,9 @@ private:
                 // note: for sleeping == false, event is emitted by load_model()
             }
             SRV_INF("%s", "server is entering sleeping state\n");
+            if (prompt_cache_on_disk()) {
+                prompt_cache_flush();
+            }
             destroy();
         } else {
             SRV_INF("%s", "server is exiting sleeping state\n");
@@ -1642,6 +1645,14 @@ private:
             SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
 
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
+
+            if (params_base.cache_disk_mib != 0) {
+                if (params_base.slot_save_path.empty()) {
+                    SRV_WRN("%s", "--cache-disk requires --slot-save-path, disabling\n");
+                } else {
+                    prompt_cache->disk_init(auto_slot_state_path(), prompt_cache_disk_key(), params_base.cache_disk_mib, params_base.cache_disk_shared, ctx_dft != nullptr);
+                }
+            }
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
         }
@@ -3009,8 +3020,60 @@ private:
         return auto_slot_state_path() + ".slot" + std::to_string(id_slot);
     }
 
+    // the file name holds only the model stem, so a replaced GGUF with the same name must not match
+    std::string prompt_cache_disk_key() const {
+        std::string key;
+
+        const auto add_file = [&key](const char * name, const std::string & path) {
+            if (path.empty()) {
+                return;
+            }
+            std::error_code ec;
+            const auto size  = std::filesystem::file_size(path, ec);
+            const auto mtime = std::filesystem::last_write_time(path, ec);
+            key += string_format("%s=%s|size=%llu|mtime=%lld\n", name, path.c_str(),
+                    (unsigned long long) size, ec ? 0LL : (long long) mtime.time_since_epoch().count());
+        };
+
+        add_file("model",  params_base.model.path);
+        add_file("draft",  params_base.speculative.draft.mparams.path);
+        add_file("mmproj", params_base.mmproj.path);
+        for (const auto & lora : params_base.lora_adapters) {
+            add_file("lora", lora.path);
+        }
+
+        key += string_format("n_ctx=%u|type_k=%s|type_v=%s|swa_full=%d\n", llama_n_ctx(ctx_tgt),
+                ggml_type_name(params_base.cache_type_k), ggml_type_name(params_base.cache_type_v), params_base.swa_full);
+
+        return key;
+    }
+
+    bool prompt_cache_on_disk() const {
+        return prompt_cache && !prompt_cache->disk_prefix.empty();
+    }
+
+    // move the slots and all RAM cache entries to the disk tier
+    void prompt_cache_flush() {
+        for (auto & slot : slots) {
+            if (slot.prompt.tokens.has_media()) {
+                SRV_INF("prompt cache: skipping slot %d (holds image/audio tokens)\n", slot.id);
+                continue;
+            }
+
+            slot.prompt_save(*prompt_cache);
+        }
+
+        prompt_cache->disk_flush();
+    }
+
     void auto_save_slots() {
         if (params_base.slot_save_path.empty() || ctx_tgt == nullptr) {
+            return;
+        }
+
+        // with the disk tier the prompt cache restores the slots on demand
+        if (prompt_cache_on_disk()) {
+            prompt_cache_flush();
             return;
         }
 
@@ -3053,7 +3116,7 @@ private:
 
     // runs once after model load, before any task, so every slot is idle and empty
     void auto_restore_slots() {
-        if (params_base.slot_save_path.empty() || ctx_tgt == nullptr) {
+        if (params_base.slot_save_path.empty() || ctx_tgt == nullptr || prompt_cache_on_disk()) {
             return;
         }
 

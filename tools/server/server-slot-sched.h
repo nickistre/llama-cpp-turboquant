@@ -5,6 +5,7 @@
 
 #include <list>
 #include <memory>
+#include <string>
 #include <vector>
 
 // which prompt goes to which slot: slot prompt state, prompt cache and slot selection
@@ -77,6 +78,13 @@ struct server_prompt_cache_state {
     }
 };
 
+// prompt cache entry on disk, only the token list stays in memory
+struct server_prompt_cache_disk_state {
+    llama_tokens tokens;
+    std::string  path;
+    size_t       size;
+};
+
 struct server_prompt_cache {
     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
@@ -91,9 +99,28 @@ struct server_prompt_cache {
     // in tokens, 0 = no limit
     size_t limit_tokens = 0;
 
+    // disk tier: entries evicted from RAM are written here instead of dropped
+    std::list<server_prompt_cache_disk_state> disk_states;
+
+    // file name prefix, empty = disk tier disabled
+    std::string disk_prefix;
+
+    // the model files and settings, entries with another key are not used
+    std::string disk_key;
+
+    // the size limit covers the entries of all servers in the directory, and entries with another key are kept
+    bool disk_shared = false;
+
+    // in bytes, 0 = no limit
+    size_t disk_limit_size = 0;
+
+    uint64_t disk_seq = 0;
+
     size_t size() const;
 
     size_t n_tokens() const;
+
+    size_t disk_size() const;
 
     server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
 
@@ -108,6 +135,36 @@ struct server_prompt_cache {
     bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
 
     void update();
+
+    // scan the prefix + ".pcache-*" files and index the ones with a matching key
+    void disk_init(const std::string & prefix, const std::string & key, int32_t limit_size_mib, bool shared, bool has_drft);
+
+    // write all RAM entries to disk (on exit and sleep)
+    void disk_flush();
+
+private:
+    // remove the oldest RAM entry, write it to disk if the disk tier is enabled
+    void evict_oldest();
+
+    bool disk_write(const server_prompt_cache_state & state);
+
+    // remove the oldest entries until size_new fits in the limit
+    void disk_make_room(size_t size_new);
+
+    // file name prefix of the entries with the current key
+    std::string disk_name_prefix() const;
+
+    void disk_remove(std::list<server_prompt_cache_disk_state>::iterator it);
+
+    // the disk entry that beats f_keep_best and f_sim_best for `tokens_new`, disk_states.end() if none
+    std::list<server_prompt_cache_disk_state>::const_iterator disk_find_better(const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, float f_keep_best, float f_sim_best) const;
+
+    // f_keep and f_sim of the start that find_better returned
+    void get_best_scores(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new,
+            std::list<server_prompt_cache_state>::const_iterator it_best, int lcp, float & f_keep, float & f_sim) const;
+
+    // restore a disk entry into the slot `id_slot`, false if the state could not be applied
+    bool disk_load(std::list<server_prompt_cache_disk_state>::const_iterator it, server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
 };
 
 // what the scheduler needs to know about a slot
