@@ -3,6 +3,7 @@
 #include "server-common.h"
 #include "server-task.h"
 
+#include <functional>
 #include <list>
 #include <memory>
 #include <string>
@@ -123,7 +124,11 @@ struct server_prompt_cache {
     size_t disk_size() const;
 
     // already_cached is set when an entry holds exactly this prompt, so the caller may drop its copy
-    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft, bool * already_cached = nullptr);
+    // to_disk is set when the entry is over the RAM limit and the caller should write it with disk_write_seq
+    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft, bool * already_cached = nullptr, bool * to_disk = nullptr);
+
+    // write the state of a sequence straight to the disk tier, without a copy in RAM
+    bool disk_write_seq(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq_id, size_t size_main, size_t size_drft);
 
     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
     // lcp: the common prefix of that state with `tokens_new`
@@ -148,6 +153,16 @@ private:
     void evict_oldest();
 
     bool disk_write(const server_prompt_cache_state & state);
+
+    // media chunks and lora configs are not stored on disk
+    bool disk_can_write(const server_prompt & prompt) const;
+
+    // write_data writes n_main + n_drft bytes of state data
+    bool disk_write_entry(const llama_tokens & tokens, const std::list<std::shared_ptr<const common_prompt_checkpoint>> & checkpoints,
+                          size_t n_main, size_t n_drft, const std::function<bool(FILE *)> & write_data);
+
+    // remove the RAM and disk entries that are a prefix of the prompt
+    void remove_contained(const server_prompt & prompt);
 
     // remove the oldest entries until size_new fits in the limit
     void disk_make_room(size_t size_new);
