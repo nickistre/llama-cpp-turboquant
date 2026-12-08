@@ -969,6 +969,24 @@ extern "C" {
                     llama_seq_id   dest_seq_id,
            llama_state_seq_flags   flags);
 
+    // Same data as llama_state_seq_get_data_ext / llama_state_seq_set_data_ext, written to / read from an open file at its current position
+    // Tensor data goes through a buffer of one tensor chunk, so the whole state is never held in host memory
+    // LLAMA_STATE_SEQ_FLAGS_ON_DEVICE is not supported
+    // Returns the number of bytes written / read, zero on failure
+    LLAMA_API size_t llama_state_seq_write_fp(
+            struct llama_context * ctx,
+                            FILE * fp,
+                    llama_seq_id   seq_id,
+           llama_state_seq_flags   flags);
+
+    // Reads at most size bytes
+    LLAMA_API size_t llama_state_seq_read_fp(
+            struct llama_context * ctx,
+                            FILE * fp,
+                          size_t   size,
+                    llama_seq_id   dest_seq_id,
+           llama_state_seq_flags   flags);
+
     //
     // Decoding
     //
