@@ -61,6 +61,23 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
     return res;
 }
 
+// 64-bit file offsets, entries can be larger than 2 GiB
+static bool file_seek(FILE * f, int64_t pos) {
+#ifdef _WIN32
+    return _fseeki64(f, pos, SEEK_SET) == 0;
+#else
+    return fseeko(f, (off_t) pos, SEEK_SET) == 0;
+#endif
+}
+
+static int64_t file_tell(FILE * f) {
+#ifdef _WIN32
+    return _ftelli64(f);
+#else
+    return (int64_t) ftello(f);
+#endif
+}
+
 // disk entries hold text tokens only; a media placeholder (LLAMA_TOKEN_NULL) never matches
 // b is read by index, since get_tokens() asserts on any server with an mtmd context
 static size_t tokens_common_prefix(const llama_tokens & a, const server_tokens & b) {
@@ -210,9 +227,40 @@ size_t server_prompt_cache::n_tokens() const {
     return res;
 }
 
-server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft, bool * already_cached) {
+void server_prompt_cache::remove_contained(const server_prompt & prompt) {
+    for (auto it = states.begin(); it != states.end();) {
+        const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
+
+        if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
+            SRV_TRC(" - removing obsolete cached prompt with length %d\n", len);
+
+            it = states.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    if (prompt.lora.empty()) {
+        for (auto it = disk_states.begin(); it != disk_states.end();) {
+            auto it_next = std::next(it);
+
+            if (tokens_common_prefix(it->tokens, prompt.tokens) == it->tokens.size()) {
+                SRV_TRC(" - removing obsolete disk cached prompt with length %zu\n", it->tokens.size());
+
+                disk_remove(it);
+            }
+
+            it = it_next;
+        }
+    }
+}
+
+server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft, bool * already_cached, bool * to_disk) {
     if (already_cached) {
         *already_cached = false;
+    }
+    if (to_disk) {
+        *to_disk = false;
     }
 
     // first check if the current state is contained fully in the cache
@@ -247,8 +295,15 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 
     const size_t state_size_kv = state_size_tgt + state_size_dft;
 
-    // skip over-limit entries to avoid disturbing the cache
+    // skip over-limit entries to avoid disturbing the cache, or write them straight to disk
     if (limit_size > 0 && state_size_kv > limit_size) {
+        if (to_disk && !disk_prefix.empty() && disk_can_write(prompt)) {
+            SRV_WRN(" - prompt state size %.3f MiB exceeds cache size limit %.3f MiB, writing it to disk\n",
+                    state_size_kv / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
+            *to_disk = true;
+            return nullptr;
+        }
+
         SRV_WRN(" - prompt state size %.3f MiB exceeds cache size limit %.3f MiB, skipping\n",
                 state_size_kv / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
         return nullptr;
@@ -282,32 +337,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 
     const size_t state_size_new = state_size_kv + checkpoints_size;
 
-    // remove any cached prompts that are fully contained in the current prompt
-    for (auto it = states.begin(); it != states.end();) {
-        const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
-
-        if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
-            SRV_TRC(" - removing obsolete cached prompt with length %d\n", len);
-
-            it = states.erase(it);
-        } else {
-            ++it;
-        }
-    }
-
-    if (prompt.lora.empty()) {
-        for (auto it = disk_states.begin(); it != disk_states.end();) {
-            auto it_next = std::next(it);
-
-            if (tokens_common_prefix(it->tokens, prompt.tokens) == it->tokens.size()) {
-                SRV_TRC(" - removing obsolete disk cached prompt with length %zu\n", it->tokens.size());
-
-                disk_remove(it);
-            }
-
-            it = it_next;
-        }
-    }
+    remove_contained(prompt);
 
     if (limit_size > 0) {
         // make room before allocating the new vectors to avoid breaching the limit
@@ -560,13 +590,44 @@ void server_prompt_cache::evict_oldest() {
     states.pop_front();
 }
 
+bool server_prompt_cache::disk_can_write(const server_prompt & prompt) const {
+    return !prompt.tokens.has_media() && prompt.lora.empty();
+}
+
 bool server_prompt_cache::disk_write(const server_prompt_cache_state & state) {
-    // media chunks and lora configs are not stored on disk
-    if (state.prompt.tokens.has_media() || !state.prompt.lora.empty() || state.data.main.empty()) {
+    if (state.data.main.empty() || !disk_can_write(state.prompt)) {
         return false;
     }
 
-    const size_t size_new = state.size();
+    const auto & data = state.data;
+
+    // no media here (checked above), so the text tokens are the full token list
+    return disk_write_entry(state.prompt.tokens.get_text_tokens(), state.prompt.checkpoints, data.main.size(), data.drft.size(), [&](FILE * f) {
+        return fwrite(data.main.data(), 1, data.main.size(), f) == data.main.size() &&
+               (data.drft.empty() || fwrite(data.drft.data(), 1, data.drft.size(), f) == data.drft.size());
+    });
+}
+
+bool server_prompt_cache::disk_write_seq(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq_id, size_t size_main, size_t size_drft) {
+    if (disk_prefix.empty() || size_main == 0 || !disk_can_write(prompt)) {
+        return false;
+    }
+
+    // the new entry replaces its prefixes; with the slot state on the device, a failed write loses only these copies
+    remove_contained(prompt);
+
+    return disk_write_entry(prompt.tokens.get_text_tokens(), prompt.checkpoints, size_main, size_drft, [&](FILE * f) {
+        return llama_state_seq_write_fp(ctx_tgt, f, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE) == size_main &&
+               (size_drft == 0 || llama_state_seq_write_fp(ctx_dft, f, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE) == size_drft);
+    });
+}
+
+bool server_prompt_cache::disk_write_entry(const llama_tokens & tokens, const std::list<std::shared_ptr<const common_prompt_checkpoint>> & checkpoints,
+                                           size_t n_main, size_t n_drft, const std::function<bool(FILE *)> & write_data) {
+    size_t size_new = n_main + n_drft;
+    for (const auto & ckpt : checkpoints) {
+        size_new += ckpt->size();
+    }
 
     if (disk_limit_size > 0 && size_new > disk_limit_size) {
         SRV_WRN(" - prompt state size %.3f MiB exceeds disk cache size limit %.3f MiB, dropping\n",
@@ -579,8 +640,6 @@ bool server_prompt_cache::disk_write(const server_prompt_cache_state & state) {
     const int64_t t_start = ggml_time_us();
 
     const std::string path = disk_name_prefix() + std::to_string(disk_seq++);
-    // no media here (checked above), so the text tokens are the full token list
-    const llama_tokens tokens = state.prompt.tokens.get_text_tokens();
 
     // write to a temporary name first, so other servers never index a partial file
     const std::string path_tmp = path + ".tmp";
@@ -596,15 +655,14 @@ bool server_prompt_cache::disk_write(const server_prompt_cache_state & state) {
     hdr.version  = PROMPT_CACHE_DISK_VERSION;
     hdr.n_key    = disk_key.size();
     hdr.n_tokens = tokens.size();
-    hdr.n_main   = state.data.main.size();
-    hdr.n_drft   = state.data.drft.size();
+    hdr.n_main   = n_main;
+    hdr.n_drft   = n_drft;
 
     bool ok = fwrite(&hdr, sizeof(hdr), 1, f) == 1;
     ok = ok && (hdr.n_key == 0 || fwrite(disk_key.data(), 1, hdr.n_key, f) == hdr.n_key);
     ok = ok && (hdr.n_tokens == 0 || fwrite(tokens.data(), sizeof(llama_token), hdr.n_tokens, f) == hdr.n_tokens);
-    ok = ok && fwrite(state.data.main.data(), 1, hdr.n_main, f) == hdr.n_main;
-    ok = ok && (hdr.n_drft == 0 || fwrite(state.data.drft.data(), 1, hdr.n_drft, f) == hdr.n_drft);
-    ok = ok && prompt_cache_disk_write_checkpoints(f, state.prompt.checkpoints);
+    ok = ok && write_data(f);
+    ok = ok && prompt_cache_disk_write_checkpoints(f, checkpoints);
     ok = (fclose(f) == 0) && ok;
 
     std::error_code ec;
@@ -827,25 +885,23 @@ bool server_prompt_cache::disk_load(std::list<server_prompt_cache_disk_state>::c
     prompt_cache_disk_header hdr;
     std::string file_key;
     llama_tokens tokens;
-    common_state_data data_main;
-    common_state_data data_drft;
     std::list<std::shared_ptr<const common_prompt_checkpoint>> checkpoints;
 
+    // the state data is streamed into the context, so check the checkpoints after it first:
+    // a bad file then never touches the slot
     FILE * f = fopen(it->path.c_str(), "rb");
     bool ok = f != nullptr && prompt_cache_disk_read_head(f, hdr, file_key, tokens) && file_key == disk_key && tokens == it->tokens;
-    if (ok) {
-        data_main.resize(hdr.n_main);
-        data_drft.resize(hdr.n_drft);
-        ok = fread(data_main.data(), 1, hdr.n_main, f) == hdr.n_main;
-        ok = ok && (hdr.n_drft == 0 || fread(data_drft.data(), 1, hdr.n_drft, f) == hdr.n_drft);
-        ok = ok && prompt_cache_disk_read_checkpoints(f, checkpoints);
-        ok = ok && (ctx_dft != nullptr || data_drft.empty());
-    }
-    if (f != nullptr) {
-        fclose(f);
-    }
+    const int64_t pos_data = ok ? file_tell(f) : -1;
+    ok = ok && pos_data >= 0 && file_seek(f, pos_data + hdr.n_main + hdr.n_drft);
+    ok = ok && prompt_cache_disk_read_checkpoints(f, checkpoints);
+    ok = ok && file_seek(f, pos_data);
+    ok = ok && (ctx_dft != nullptr || hdr.n_drft == 0);
 
     if (!ok) {
+        if (f != nullptr) {
+            fclose(f);
+        }
+
         // with a shared disk another server may have removed the file
         SRV_WRN("failed to read prompt cache entry %s, removing it\n", it->path.c_str());
         disk_remove(it);
@@ -853,15 +909,19 @@ bool server_prompt_cache::disk_load(std::list<server_prompt_cache_disk_state>::c
     }
 
     // on failure the entry is kept, the caller can free cells and retry
-    if (llama_state_seq_set_data_ext(ctx_tgt, data_main.data(), data_main.size(), id_slot, 0) != data_main.size()) {
+    if (llama_state_seq_read_fp(ctx_tgt, f, hdr.n_main, id_slot, 0) != hdr.n_main) {
         SRV_ERR("failed to restore state from %s\n", it->path.c_str());
+        fclose(f);
         return false;
     }
 
-    if (!data_drft.empty() && llama_state_seq_set_data_ext(ctx_dft, data_drft.data(), data_drft.size(), id_slot, 0) != data_drft.size()) {
+    if (hdr.n_drft > 0 && (!file_seek(f, pos_data + hdr.n_main) || llama_state_seq_read_fp(ctx_dft, f, hdr.n_drft, id_slot, 0) != hdr.n_drft)) {
         SRV_WRN("failed to restore draft state from %s\n", it->path.c_str());
+        fclose(f);
         return false;
     }
+
+    fclose(f);
 
     prompt = server_prompt {
         server_tokens(tokens, tokens_new.has_mtmd),

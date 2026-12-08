@@ -181,6 +181,9 @@ struct llama_context {
     size_t state_seq_get_data(llama_seq_id seq_id,       uint8_t * dst, size_t size, llama_state_seq_flags flags);
     size_t state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags);
 
+    size_t state_seq_write_fp(llama_seq_id seq_id, FILE * fp,              llama_state_seq_flags flags);
+    size_t state_seq_read_fp (llama_seq_id seq_id, FILE * fp, size_t size, llama_state_seq_flags flags);
+
     bool state_load_file(
             const char * filepath,
            llama_token * tokens_out,
