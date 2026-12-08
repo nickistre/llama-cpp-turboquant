@@ -673,6 +673,7 @@ struct common_params {
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     int32_t cache_disk_mib      = 0;     // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     bool    cache_disk_shared   = false; // cache_disk_mib covers all servers using the same slot_save_path
+    int32_t cache_ram_min_checkpoints = 0; // write to disk instead of trimming below this many checkpoints, -1 = all
     enum common_decode_overflow_policy decode_overflow_policy = COMMON_DECODE_OVERFLOW_POLICY_OFF; // park a session on decode KV exhaustion instead of failing all
     int32_t decode_overflow_reserve = -1; // free cells to keep when starting a session, -1 = 1 cell for resumed parked sessions only
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise

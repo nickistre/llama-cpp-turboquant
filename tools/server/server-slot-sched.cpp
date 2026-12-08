@@ -330,8 +330,19 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
             checkpoints_dropped += (*it)->size();
         }
 
+        // too few checkpoints left: write the full entry to disk if it fits there, else keep the trimmed one in RAM
+        const size_t n_ckpt_min = min_checkpoints < 0 ? prompt.checkpoints.size() : std::min<size_t>(min_checkpoints, prompt.checkpoints.size());
+        const size_t size_full  = state_size_kv + checkpoints_size + checkpoints_dropped;
+        if (n_ckpt_kept < n_ckpt_min && to_disk && !disk_prefix.empty() && disk_can_write(prompt) &&
+            (disk_limit_size == 0 || size_full <= disk_limit_size)) {
+            SRV_WRN(" - prompt state size %.3f MiB exceeds cache size limit %.3f MiB, writing it to disk with all %zu checkpoints (RAM would keep %zu, minimum %zu)\n",
+                    size_full / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0), prompt.checkpoints.size(), n_ckpt_kept, n_ckpt_min);
+            *to_disk = true;
+            return nullptr;
+        }
+
         SRV_WRN(" - prompt state size %.3f MiB exceeds cache size limit %.3f MiB, keeping the newest %zu of %zu checkpoints (%.3f MiB dropped)\n",
-                (state_size_kv + checkpoints_size + checkpoints_dropped) / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0),
+                size_full / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0),
                 n_ckpt_kept, prompt.checkpoints.size(), checkpoints_dropped / (1024.0 * 1024.0));
     }
 
