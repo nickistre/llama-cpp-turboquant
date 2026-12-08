@@ -23,6 +23,8 @@ to serve as the standard build for internal deployments (`home-kubernetes/llamac
 that make it up, and the upstream PR, issue or discussion it came from.
 `git log --first-parent f7c3638e8..` lists the merges, and `git log --no-merges f7c3638e8..`
 lists every commit this branch adds to the TurboQuant base.
+`main-upstream-custom` carries items 2, 3, 5, 6 and 8 re-ported onto current upstream `master`,
+without the TurboQuant base; see "About this branch" in its README.
 
 1. **Base: TurboQuant** - [TheTom/llama-cpp-turboquant](https://github.com/TheTom/llama-cpp-turboquant)
    (`feature/turboquant-kv-cache`, rebased onto `f7c3638e8` on 2026-12-01). Adds the
