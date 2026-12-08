@@ -109,6 +109,18 @@ lists every commit this branch adds to the TurboQuant base.
    shares checkpoints between the slot and the prompt cache by reference instead of copying
    them. It conflicts with every branch feature that handles `server_prompt::checkpoints`
    (items 2, 3, 5, 6).
+8. **Over-limit prompt cache entries go straight to disk** (`feature/prompt-cache-disk-stream`:
+   `e6be6268a`) - with `--cache-disk` on, a slot state larger than the whole `--cache-ram` limit
+   used to be skipped (log: `exceeds cache size limit ..., skipping`), so a long session (e.g. a
+   2.2 GiB state at ~140k tokens against `--cache-ram 2048`) was lost when its slot was reused.
+   Now it is written to the disk tier (log: `..., writing it to disk`) through a new fork-only API,
+   `llama_state_seq_write_fp()`, which streams the sequence state to a `FILE *` one tensor chunk at
+   a time, so the state is never copied whole into host RAM. Disk restore streams back the same way
+   (`llama_state_seq_read_fp()`); before, every disk restore allocated the full state in RAM. The
+   `.pcache-*` file format does not change. Without `--cache-disk` the entry is still skipped.
+   Tested on CPU only so far.
+   Branch feature, nothing upstream. The same change is on `main-upstream-custom` as
+   `feature/prompt-cache-disk-stream-up`.
 
 ## About this fork
 
