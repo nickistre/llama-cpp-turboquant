@@ -17,6 +17,86 @@
 
 </div>
 
+## About this branch
+
+`main-upstream-custom` is upstream `ggml-org/llama.cpp` `master` at `309dc3403` (2026-12-07)
+plus the server features of `main-custom` (the TurboQuant fork build), re-ported onto upstream's
+server code. It is the build for internal deployments that want current upstream model and
+backend support without the TurboQuant KV-cache and weight types. Each item is a separate
+branch off `309dc3403`, merged here with a merge commit, and lists its branch, its commits and
+the `main-custom` commits it was ported from. `git log --first-parent 309dc3403..` lists the
+merges, and `git log --no-merges 309dc3403..` lists every commit this branch adds to upstream.
+
+Upstream's prompt cache and slot selection moved to `tools/server/server-slot-sched.cpp`, and
+checkpoints are shared between the slot and the prompt cache by reference (upstream
+[PR #30137](https://github.com/ggml-org/llama.cpp/pull/30137)), so these are re-ports, not
+cherry-picks. Not carried over from `main-custom`: the TurboQuant base (turbo2-6 KV types, TQ
+weight types, `--moe-cache`, KV streaming), and the backports `backport/cuda-mmq` and
+`backport/kv-partial-only`, which this upstream base already has
+([#29941](https://github.com/ggml-org/llama.cpp/pull/29941),
+[#29953](https://github.com/ggml-org/llama.cpp/pull/29953),
+[#30514](https://github.com/ggml-org/llama.cpp/pull/30514)).
+
+1. **Auto-save/restore slot state** (`feature/slot-autosave-up`: `8732d2838`, `dbaf7b763`; from
+   `main-custom` `8722cc7a8`, `4933289db`, `240f02cb1`, `b33ddfc61`) - adapted from the
+   auto-save/restore commit in
+   [European-tech's PR #20822](https://github.com/ggml-org/llama.cpp/pull/20822) (open,
+   unmerged upstream). With `--slot-save-path` set, each slot is saved on exit to its own file
+   (`<model>[-mtmd].slotN`) and restored on the next start of the same model, so a llama-swap
+   model swap or a host restart does not force a full prompt re-prefill. Uses upstream's slot
+   file format (tokens, checkpoint appendix, draft state) instead of the fork's `.ckpt` sidecar,
+   so slots holding image or audio tokens are saved too. The old file of a slot is removed
+   before each save, and the shared per-model file of older builds is not restored. Skipped
+   while the context is not loaded (sleeping).
+2. **Prompt cache disk tier** (`--cache-disk N`, MiB, `-1` = no limit; `feature/disk-cache-up`:
+   `e4dc67433`; from `main-custom` `7cf79867b`, `fee24481f`, `4b924522e`) - entries evicted from
+   the `--cache-ram` prompt cache are written to `--slot-save-path` instead of dropped, and the
+   whole RAM cache plus every slot is written there on exit or sleep. A returning conversation
+   restores from disk instead of re-prefilling. When enabled it replaces the per-slot
+   auto-save/restore above. Each file holds a key of the model files and KV settings. With
+   `--cache-disk-shared`, the size limit covers every server using the same `--slot-save-path`
+   (e.g. all llama-swap models): the oldest entries of any model are removed first, and entries
+   with another key are kept instead of deleted. Differences from `main-custom`: the slot
+   scheduler also sees the disk entries (`has_better()`), a disk entry is removed only after its
+   state is applied, and the file format is v2 (checkpoints carry the speculative state, v1
+   files are removed as unusable). Entries with media or a LoRA config stay RAM-only. Branch
+   feature, nothing upstream; the request it answers is
+   [issue #20697](https://github.com/ggml-org/llama.cpp/issues/20697).
+3. **Keep the newest checkpoints in an over-limit prompt cache entry**
+   (`fix/prompt-cache-checkpoint-trim-up`: `be82fb5aa`; cherry-pick of `main-custom`
+   `1fd118e48`) - `server_prompt_cache::alloc()` used to skip a whole entry when its state plus
+   context checkpoints exceeded `--cache-ram`, so long sessions on hybrid-recurrent models were
+   never cached. Now only a state that is over the limit on its own is skipped (but see item 5).
+   Otherwise the entry keeps the newest checkpoints that fit (log: `keeping the newest N of M
+   checkpoints`). Branch fix, nothing upstream; upstream
+   [PR #24649](https://github.com/ggml-org/llama.cpp/pull/24649) (closed unmerged) took the
+   opposite approach of dropping checkpoints from cache entries.
+4. **Decode-overflow parking** (`--decode-overflow-policy off|newest|largest|least-output`,
+   default `off`; `feature/decode-overflow-parking-up`: `6c2325a34`; from `main-custom`
+   `2bffcda05`, `b1c4c3a34`) - ported from the sample commits in
+   [ggml-org/llama.cpp discussion #31976](https://github.com/ggml-org/llama.cpp/discussions/31976)
+   (proposal only, nothing merged upstream). With `--kv-unified`, a decode that runs out of KV
+   cells normally fails every active session with "Context size has been exceeded". With the
+   policy set, one session is saved to the `--cache-ram` prompt cache and deferred, the others
+   keep decoding, and it resumes from the cache when there is room, as one uninterrupted
+   response to the client. `--decode-overflow-reserve N` holds back sessions that would leave N
+   or fewer cells free. Requires `--kv-unified` and `--cache-ram`. New against `main-custom`:
+   works with MTP speculative decoding (the drafter's per-sequence state moves with the parked
+   session); it turns itself off with a warning for EAGLE3, DFlash or DSpark drafting. Also
+   defers a prompt-cache restore that fails for lack of cells while other slots decode, instead
+   of re-prefilling the whole prompt.
+5. **Over-limit prompt cache entries go straight to disk**
+   (`feature/prompt-cache-disk-stream-up`: `e328460b8`; same change as `main-custom`
+   `e6be6268a`) - with `--cache-disk` on, a slot state larger than the whole `--cache-ram` limit
+   used to be skipped (log: `exceeds cache size limit ..., skipping`), so a long session (e.g. a
+   2.2 GiB state at ~140k tokens against `--cache-ram 2048`) was lost when its slot was reused.
+   Now it is written to the disk tier (log: `..., writing it to disk`) through a new fork-only
+   API, `llama_state_seq_write_fp()`, which streams the sequence state to a `FILE *` one tensor
+   chunk at a time, so the state is never copied whole into host RAM. Disk restore streams back
+   the same way (`llama_state_seq_read_fp()`); before, every disk restore allocated the full
+   state in RAM. The `.pcache-*` file format does not change. Without `--cache-disk` the entry
+   is still skipped. Tested on CPU only so far.
+
 ## Description
 
 The main goal of `llama.cpp` is to enable LLM (and MLLM) inference with minimal setup and state-of-the-art performance on a wide range of hardware - locally and in the cloud.
