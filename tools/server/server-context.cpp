@@ -465,7 +465,11 @@ struct server_slot {
         SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
                 (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
 
-        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft, already_cached);
+        bool to_disk = false;
+        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft, already_cached, &to_disk);
+        if (to_disk) {
+            return prompt_cache.disk_write_seq(prompt, ctx_tgt, ctx_dft, id, cur_size_tgt, cur_size_dft);
+        }
         if (cur == nullptr) {
             return false;
         }

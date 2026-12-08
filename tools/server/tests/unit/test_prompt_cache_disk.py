@@ -126,6 +126,54 @@ def test_prompt_cache_disk_shared():
     assert len(files) == 1 and files != files_a
 
 
+def test_prompt_cache_disk_over_ram_limit():
+    global server
+    # the state of the long prompt is larger than the whole RAM cache, so it goes straight to disk
+    server.cache_ram = 1
+    server.n_ctx = 2048
+    long_a = (PROMPT_A + " ") * 18
+    server.start()
+
+    n_a = complete(long_a)
+    assert n_a > 1000
+    complete(PROMPT_B)
+
+    with open(server.log_path) as f:
+        log = f.read()
+    assert "exceeds cache size limit 1.000 MiB, writing it to disk" in log
+    assert "exceeds cache size limit 1.000 MiB, skipping" not in log
+    assert len(disk_entries()) == 1
+
+    assert complete(long_a) < 5
+    with open(server.log_path) as f:
+        assert "tokens from disk" in f.read()
+
+    # on exit the slot is written straight to disk too, and restored after a restart
+    server.stop()
+    assert len(disk_entries()) >= 1
+    server.start()
+    assert complete(long_a) < 5
+
+
+def test_prompt_cache_disk_over_ram_limit_no_disk():
+    global server
+    # without the disk tier an over-limit entry is still skipped
+    server.cache_ram = 1
+    server.cache_disk = None
+    server.n_ctx = 2048
+    long_a = (PROMPT_A + " ") * 18
+    server.start()
+
+    n_a = complete(long_a)
+    complete(PROMPT_B)
+    # only the BOS token is shared with the slot
+    assert complete(long_a) >= n_a - 1
+
+    with open(server.log_path) as f:
+        assert "exceeds cache size limit 1.000 MiB, skipping" in f.read()
+    assert len(disk_entries()) == 0
+
+
 def test_prompt_cache_disk_mtmd_text_only():
     global server
     # text-only prompts on a server with an mmproj loaded are written and restored like any other
