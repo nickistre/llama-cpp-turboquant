@@ -129,6 +129,7 @@ class ServerProcess:
     cache_ram: int | None = None
     cache_disk: int | None = None
     cache_disk_shared: bool = False
+    cache_ram_min_checkpoints: int | None = None
     ctx_checkpoints: int | None = None
     checkpoint_min_step: int | None = None
     override_kv: str | None = None
@@ -326,6 +327,8 @@ class ServerProcess:
             server_args.extend(["--cache-disk", self.cache_disk])
         if self.cache_disk_shared:
             server_args.append("--cache-disk-shared")
+        if self.cache_ram_min_checkpoints is not None:
+            server_args.extend(["--cache-ram-min-checkpoints", self.cache_ram_min_checkpoints])
         if self.ctx_checkpoints is not None:
             server_args.extend(["--ctx-checkpoints", self.ctx_checkpoints])
         if self.checkpoint_min_step is not None:

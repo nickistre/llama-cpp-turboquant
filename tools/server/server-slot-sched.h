@@ -115,6 +115,9 @@ struct server_prompt_cache {
     // in bytes, 0 = no limit
     size_t disk_limit_size = 0;
 
+    // write an entry to disk instead of keeping fewer than this many of its checkpoints in RAM, -1 = all
+    int32_t min_checkpoints = 0;
+
     uint64_t disk_seq = 0;
 
     size_t size() const;
@@ -124,7 +127,7 @@ struct server_prompt_cache {
     size_t disk_size() const;
 
     // already_cached is set when an entry holds exactly this prompt, so the caller may drop its copy
-    // to_disk is set when the entry is over the RAM limit and the caller should write it with disk_write_seq
+    // to_disk is set when the entry is over the RAM limit (or would keep fewer than min_checkpoints) and the caller should write it with disk_write_seq
     server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft, bool * already_cached = nullptr, bool * to_disk = nullptr);
 
     // write the state of a sequence straight to the disk tier, without a copy in RAM
