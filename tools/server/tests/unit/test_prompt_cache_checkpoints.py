@@ -1,3 +1,4 @@
+import glob
 import os
 import tempfile
 import pytest
@@ -53,6 +54,75 @@ def test_prompt_cache_trims_checkpoints():
         log = f.read()
     assert "keeping the newest" in log
     assert "MiB, skipping" not in log
+
+
+def disk_entries() -> list[str]:
+    return glob.glob(os.path.join(server.slot_save_path, "*.pcache-*"))
+
+
+@pytest.mark.parametrize("min_checkpoints", [2, 5, -1])
+def test_prompt_cache_min_checkpoints_writes_to_disk(min_checkpoints: int):
+    global server
+    # RAM keeps only 1 of the 2 checkpoints, below the minimum, so A goes to disk with both
+    server.cache_ram = 50
+    server.slot_save_path = tempfile.mkdtemp()
+    server.cache_disk = -1
+    server.cache_ram_min_checkpoints = min_checkpoints
+    server.start()
+
+    n_a = complete(PROMPT_A)
+    assert n_a > 1000
+    complete(PROMPT_B)
+
+    with open(server.log_path) as f:
+        log = f.read()
+    assert "writing it to disk with all 2 checkpoints" in log
+    assert "keeping the newest" not in log
+    files = disk_entries()
+    assert len(files) == 1
+    assert os.path.getsize(files[0]) > 50 * 1024 * 1024
+
+    assert complete(PROMPT_A + " more words here") < n_a // 4
+    with open(server.log_path) as f:
+        assert "tokens from disk" in f.read()
+
+
+@pytest.mark.parametrize("min_checkpoints", [0, 1])
+def test_prompt_cache_min_checkpoints_met_trims(min_checkpoints: int):
+    global server
+    # RAM keeps 1 checkpoint, which meets the minimum, so A stays in RAM
+    server.cache_ram = 50
+    server.slot_save_path = tempfile.mkdtemp()
+    server.cache_disk = -1
+    server.cache_ram_min_checkpoints = min_checkpoints
+    server.start()
+
+    n_a = complete(PROMPT_A)
+    complete(PROMPT_B)
+    assert complete(PROMPT_A + " more words here") < n_a // 4
+
+    with open(server.log_path) as f:
+        log = f.read()
+    assert "keeping the newest 1 of 2" in log
+    assert "writing it to disk" not in log
+    assert len(disk_entries()) == 0
+
+
+def test_prompt_cache_min_checkpoints_no_disk_trims():
+    global server
+    # without the disk tier the minimum cannot be met, and a trimmed entry is better than none
+    server.cache_ram = 50
+    server.cache_ram_min_checkpoints = -1
+    server.start()
+
+    n_a = complete(PROMPT_A)
+    complete(PROMPT_B)
+    assert complete(PROMPT_A + " more words here") < n_a // 4
+
+    with open(server.log_path) as f:
+        log = f.read()
+    assert "keeping the newest" in log
+    assert "writing it to disk" not in log
 
 
 def test_prompt_cache_skips_state_over_limit():
