@@ -121,6 +121,18 @@ weight types, `--moe-cache`, KV streaming), and the backports `backport/cuda-mmq
    UD-Q4_K_XL, `-ctk q8_0 -ctv q8_0 -fa 1 -ncmoe 99`: 14.9 -> 24.0 t/s at depth 131072, 22.5 -> 23.8
    at 32768, 24.0 -> 22.5 at 8192, 24.5 -> 23.2 at 0. Depth 0 does not take the new path, so the
    ~5% drop at 0 and 8192 is within this run's drift (not separated by a rerun).
+8. **Binary images built by Gitea Actions** (`feature/ci-binaries-up`: `9b3698d9a`; same files as
+   `main-custom` `f39d73b40`) - `.gitea/workflows/binaries.yaml` builds every push to this branch
+   for CUDA (sm_75) and ROCm (gfx1100), and pushes each build as a `FROM scratch` image
+   `gitea.house.nickistre.net/home/llama.cpp-custom:main-upstream-custom-<backend>-<sha9>`, plus
+   the moving tag `main-upstream-custom-<backend>`. The image holds only `/opt/llama`:
+   `llama-server`, `llama-cli`, `llama-bench`, `llama-perplexity` and `test-backend-ops`, linked
+   static (`BUILD_SHARED_LIBS=OFF`) so they cannot load `main-custom`'s same-named `.so` files in a
+   shared image, plus `moe-cache-tune.py`. CPU code is built for AVX2/FMA/F16C/BMI2 with
+   `GGML_NATIVE=OFF`, the common set of the deploy hosts and CI runners. Use it with
+   `COPY --from=<image> /opt/llama/ /opt/llama-up/`. Because `.gitea/workflows` exists, Gitea
+   ignores the upstream `.github/workflows` on this branch. Differences from `main-custom`: no
+   Vulkan build, static instead of shared.
 
 ## Description
 
