@@ -23,7 +23,7 @@ to serve as the standard build for internal deployments (`home-kubernetes/llamac
 that make it up, and the upstream PR, issue or discussion it came from.
 `git log --first-parent f7c3638e8..` lists the merges, and `git log --no-merges f7c3638e8..`
 lists every commit this branch adds to the TurboQuant base.
-`main-upstream-custom` carries items 2, 3, 5, 6 and 8 re-ported onto current upstream `master`,
+`main-upstream-custom` carries items 2, 3, 5, 6, 8 and 9 re-ported onto current upstream `master`,
 without the TurboQuant base; see "About this branch" in its README.
 
 1. **Base: TurboQuant** - [TheTom/llama-cpp-turboquant](https://github.com/TheTom/llama-cpp-turboquant)
@@ -123,6 +123,18 @@ without the TurboQuant base; see "About this branch" in its README.
    Tested on CPU only so far.
    Branch feature, nothing upstream. The same change is on `main-upstream-custom` as
    `feature/prompt-cache-disk-stream-up`.
+9. **Minimum checkpoints before the disk tier takes an entry** (`--cache-ram-min-checkpoints N`,
+   default `0`; `feature/prompt-cache-min-checkpoints`: `3ba96749d`) - item 6 keeps an entry in RAM
+   by dropping its oldest checkpoints, down to none (log: `keeping the newest 0 of 3 checkpoints`).
+   A recurrent or SWA state without a checkpoint can only be extended, so re-sending the same or a
+   shorter prompt re-processes it from token 0, and the dropped checkpoints are gone for good when
+   the entry later moves to disk. With N set and `--cache-disk` on, an entry that would keep fewer
+   than N checkpoints (capped at the number it has; `-1` = all) is written whole to the disk tier
+   instead (log: `..., writing it to disk with all M checkpoints`). If the disk tier cannot take it
+   (no `--cache-disk`, media tokens, speculative checkpoint state, over the `--cache-disk` limit),
+   the entry is trimmed as before. Tested on CPU only so far.
+   Branch feature, nothing upstream. The same change is on `main-upstream-custom` as
+   `feature/prompt-cache-min-checkpoints-up`.
 
 ## About this fork
 
