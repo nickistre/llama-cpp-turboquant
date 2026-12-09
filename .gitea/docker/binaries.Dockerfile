@@ -1,10 +1,9 @@
 # syntax=docker/dockerfile:1
-# Binary images for .gitea/workflows/binaries.yaml. One target per backend
+# Build stages for .gitea/workflows/binaries.yaml. One target per backend
 # (cuda, rocm, vulkan); each is FROM scratch and holds only /opt/llama:
 # llama-server, llama-cli, llama-bench, llama-perplexity, test-backend-ops
-# and, for a shared build, their .so files (RUNPATH $ORIGIN).
-# Use from another image:
-#   COPY --from=gitea.house.nickistre.net/home/llama.cpp-custom:<tag> /opt/llama/ /opt/llama/
+# and, for a shared build, their .so files (RUNPATH $ORIGIN). CI exports the
+# target with `outputs: type=local` and packs /opt/llama into the release tarball.
 # The build context is the source tree at the commit to build. The toolchain
 # comes from builders.Dockerfile; CI passes BUILDER_SUFFIX=-<hash>, and the
 # empty default takes the moving <backend> tag.
