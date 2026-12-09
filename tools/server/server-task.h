@@ -711,7 +711,7 @@ struct server_prompt_cache {
     size_t disk_limit_size = 0;
 
     // write an entry to disk instead of keeping fewer than this many of its checkpoints in RAM, -1 = all
-    int32_t min_checkpoints = 0;
+    int32_t min_checkpoints = 1;
 
     uint64_t disk_seq = 0;
 
