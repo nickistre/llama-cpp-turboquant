@@ -108,6 +108,35 @@ def test_prompt_cache_min_checkpoints_met_trims(min_checkpoints: int):
     assert len(disk_entries()) == 0
 
 
+@pytest.mark.parametrize("min_checkpoints", [None, 0])
+def test_prompt_cache_min_checkpoints_default(min_checkpoints: int | None):
+    global server
+    # the state fits, but not with any checkpoint: by default A goes to disk with both, 0 trims to none
+    server.cache_ram = 30
+    server.slot_save_path = tempfile.mkdtemp()
+    server.cache_disk = -1
+    server.cache_ram_min_checkpoints = min_checkpoints
+    server.start()
+
+    n_a = complete(PROMPT_A)
+    complete(PROMPT_B)
+    # the entry ends with the generated tokens, so this prompt needs a checkpoint to roll back to
+    n_next = complete(PROMPT_A + " more words here")
+
+    with open(server.log_path) as f:
+        log = f.read()
+    if min_checkpoints is None:
+        assert "writing it to disk with all 2 checkpoints (RAM would keep 0, minimum 1)" in log
+        assert "keeping the newest" not in log
+        assert "tokens from disk" in log
+        assert n_next < n_a // 4
+    else:
+        assert "keeping the newest 0 of 2" in log
+        assert "writing it to disk" not in log
+        assert len(disk_entries()) == 0
+        assert n_next > n_a // 2
+
+
 def test_prompt_cache_min_checkpoints_no_disk_trims():
     global server
     # without the disk tier the minimum cannot be met, and a trimmed entry is better than none
