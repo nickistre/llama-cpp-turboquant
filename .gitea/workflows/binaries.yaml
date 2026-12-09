@@ -1,6 +1,6 @@
 # Builds the binaries of this branch for each backend and pushes them as
 # gitea.house.nickistre.net/home/llama.cpp-custom:<branch>-<backend>-<sha9>
-# plus the moving tag <branch>-<backend>. See .gitea/docker/binaries.Dockerfile.
+# plus the moving tag <branch>-<backend>. See .gitea/docker/binaries.Dockerfile and builders.Dockerfile.
 # Needs the variables REGISTRY, ACTIONS_USER and the secret REGISTRY_TOKEN.
 # The workflow differs per main: main-upstream-custom has no vulkan build and links static.
 name: Build binaries
@@ -41,6 +41,31 @@ jobs:
           username: ${{ vars.ACTIONS_USER }}
           password: ${{ secrets.REGISTRY_TOKEN }}
 
+      # Toolchain image, keyed by the hash of builders.Dockerfile; built only when that tag is missing.
+      - id: builder
+        shell: bash
+        run: |
+          repo="${{ vars.REGISTRY }}/${{ gitea.repository }}-builder"
+          suffix="-$(sha256sum .gitea/docker/builders.Dockerfile | cut -c1-12)"
+          echo "repo=$repo" >> "$GITHUB_OUTPUT"
+          echo "suffix=$suffix" >> "$GITHUB_OUTPUT"
+          if docker buildx imagetools inspect "$repo:${{ matrix.backend }}$suffix" > /dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - if: steps.builder.outputs.exists != 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .gitea/docker
+          file: .gitea/docker/builders.Dockerfile
+          target: ${{ matrix.backend }}
+          push: true
+          tags: |
+            ${{ steps.builder.outputs.repo }}:${{ matrix.backend }}${{ steps.builder.outputs.suffix }}
+            ${{ steps.builder.outputs.repo }}:${{ matrix.backend }}
+
       - id: meta
         uses: docker/metadata-action@v5
         with:
@@ -54,7 +79,10 @@ jobs:
           context: .
           file: .gitea/docker/binaries.Dockerfile
           target: ${{ matrix.backend }}
-          build-args: BUILD_SHARED_LIBS=ON
+          build-args: |
+            BUILD_SHARED_LIBS=ON
+            BUILDER_REPO=${{ steps.builder.outputs.repo }}
+            BUILDER_SUFFIX=${{ steps.builder.outputs.suffix }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
