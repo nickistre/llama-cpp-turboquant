@@ -1,8 +1,9 @@
-# Builds the binaries of this branch for each backend and pushes them as
-# gitea.house.nickistre.net/home/llama.cpp-custom:<branch>-<backend>-<sha9>
-# plus the moving tag <branch>-<backend>. See .gitea/docker/binaries.Dockerfile.
-# Needs the variables REGISTRY, ACTIONS_USER and the secret REGISTRY_TOKEN.
-# The workflow differs per main: main-upstream-custom has no vulkan build and links static.
+# Builds the binaries of this branch for each backend and publishes them as the Gitea release
+# <branch>-<sha9> with one asset per backend, <branch>-<backend>-<sha9>.tar.gz (+ .sha256).
+# Only the newest 10 releases of the branch are kept. See .gitea/docker/binaries.Dockerfile,
+# builders.Dockerfile and .gitea/scripts/release.sh.
+# Needs the variables REGISTRY, ACTIONS_USER and the secret REGISTRY_TOKEN (builder images).
+# The workflow differs per main: main-upstream-custom has no vulkan build.
 name: Build binaries
 
 on:
@@ -24,11 +25,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - id: tag
+      - id: asset
         shell: bash
-        run: |
-          echo "name=${GITHUB_REF_NAME//\//-}-${{ matrix.backend }}" >> "$GITHUB_OUTPUT"
-          echo "short=${GITHUB_SHA::9}" >> "$GITHUB_OUTPUT"
+        run: echo "name=${GITHUB_REF_NAME//\//-}-${{ matrix.backend }}-${GITHUB_SHA::9}" >> "$GITHUB_OUTPUT"
 
       # network=host: see llamacpp-amd .gitea/workflows/build.yaml (MTU 1450 on the runner pods).
       - uses: docker/setup-buildx-action@v3
@@ -41,20 +40,73 @@ jobs:
           username: ${{ vars.ACTIONS_USER }}
           password: ${{ secrets.REGISTRY_TOKEN }}
 
-      - id: meta
-        uses: docker/metadata-action@v5
+      # Toolchain image, keyed by the hash of builders.Dockerfile; built only when that tag is missing.
+      - id: builder
+        shell: bash
+        run: |
+          repo="${{ vars.REGISTRY }}/${{ gitea.repository }}-builder"
+          suffix="-$(sha256sum .gitea/docker/builders.Dockerfile | cut -c1-12)"
+          echo "repo=$repo" >> "$GITHUB_OUTPUT"
+          echo "suffix=$suffix" >> "$GITHUB_OUTPUT"
+          if docker buildx imagetools inspect "$repo:${{ matrix.backend }}$suffix" > /dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - if: steps.builder.outputs.exists != 'true'
+        uses: docker/build-push-action@v6
         with:
-          images: ${{ vars.REGISTRY }}/${{ gitea.repository }}
+          context: .gitea/docker
+          file: .gitea/docker/builders.Dockerfile
+          target: ${{ matrix.backend }}
+          push: true
           tags: |
-            type=raw,value=${{ steps.tag.outputs.name }}-${{ steps.tag.outputs.short }}
-            type=raw,value=${{ steps.tag.outputs.name }}
+            ${{ steps.builder.outputs.repo }}:${{ matrix.backend }}${{ steps.builder.outputs.suffix }}
+            ${{ steps.builder.outputs.repo }}:${{ matrix.backend }}
 
       - uses: docker/build-push-action@v6
         with:
           context: .
           file: .gitea/docker/binaries.Dockerfile
           target: ${{ matrix.backend }}
-          build-args: BUILD_SHARED_LIBS=ON
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            BUILD_SHARED_LIBS=ON
+            BUILDER_REPO=${{ steps.builder.outputs.repo }}
+            BUILDER_SUFFIX=${{ steps.builder.outputs.suffix }}
+          outputs: type=local,dest=out
+
+      - shell: bash
+        run: |
+          mkdir -p dist
+          tar -C out/opt -czf "dist/${{ steps.asset.outputs.name }}.tar.gz" llama
+          cd dist && sha256sum "${{ steps.asset.outputs.name }}.tar.gz" > "${{ steps.asset.outputs.name }}.tar.gz.sha256"
+          ls -la
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.backend }}
+          path: dist/
+          retention-days: 1
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - shell: bash
+        env:
+          API: ${{ github.api_url }}/repos/${{ gitea.repository }}
+          TOKEN: ${{ gitea.token }}
+          BRANCH: ${{ gitea.ref_name }}
+          SHA: ${{ gitea.sha }}
+          KEEP: "10"
+        run: bash .gitea/scripts/release.sh
