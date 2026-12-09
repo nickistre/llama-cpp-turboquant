@@ -23,7 +23,7 @@ to serve as the standard build for internal deployments (`home-kubernetes/llamac
 that make it up, and the upstream PR, issue or discussion it came from.
 `git log --first-parent f7c3638e8..` lists the merges, and `git log --no-merges f7c3638e8..`
 lists every commit this branch adds to the TurboQuant base.
-`main-upstream-custom` carries items 2, 3, 5, 6, 8 and 9 re-ported onto current upstream `master`,
+`main-upstream-custom` carries items 2, 3, 5, 6, 8, 9 and 10 re-ported onto current upstream `master`,
 without the TurboQuant base; see "About this branch" in its README.
 
 1. **Base: TurboQuant** - [TheTom/llama-cpp-turboquant](https://github.com/TheTom/llama-cpp-turboquant)
@@ -137,6 +137,20 @@ without the TurboQuant base; see "About this branch" in its README.
    only so far.
    Branch feature, nothing upstream. The same change is on `main-upstream-custom` as
    `feature/prompt-cache-min-checkpoints-up`.
+10. **Binary images built by Gitea Actions** (`feature/ci-binaries`: `f39d73b40`) -
+   `.gitea/workflows/binaries.yaml` builds every push to this branch for CUDA (sm_75), ROCm
+   (gfx1100) and Vulkan, and pushes each build as a `FROM scratch` image
+   `gitea.house.nickistre.net/home/llama.cpp-custom:main-custom-<backend>-<sha9>`, plus the moving
+   tag `main-custom-<backend>`. The image holds only `/opt/llama`: `llama-server`, `llama-cli`,
+   `llama-bench`, `llama-perplexity`, `test-backend-ops` and their `.so` files (RUNPATH `$ORIGIN`;
+   the Vulkan image also ships the LunarG SDK `libvulkan.so.1`). CPU code is built for
+   AVX2/FMA/F16C/BMI2 with `GGML_NATIVE=OFF`, the common set of the deploy hosts and CI runners,
+   so the result does not depend on the runner. Use it with
+   `COPY --from=<image> /opt/llama/ /opt/llama/`, or `podman create` + `podman cp` to get the files
+   on a host. Because `.gitea/workflows` exists, Gitea ignores the upstream `.github/workflows` on
+   this branch. The Vulkan target was built locally with podman and run on hina's iGPU:
+   `test-backend-ops -b Vulkan0 -o ADD` 99/99. The same files are on `main-upstream-custom` as
+   `feature/ci-binaries-up` (CUDA and ROCm only, static).
 
 ## About this fork
 
