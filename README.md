@@ -21,11 +21,12 @@
 
 `main-upstream-custom` is upstream `ggml-org/llama.cpp` `master` at `309dc3403` (2026-12-07)
 plus the server features of `main-custom` (the TurboQuant fork build), re-ported onto upstream's
-server code. It is the build for internal deployments that want current upstream model and
-backend support without the TurboQuant KV-cache and weight types. Each item is a separate
-branch off `309dc3403`, merged here with a merge commit, and lists its branch, its commits and
-the `main-custom` commits it was ported from. `git log --first-parent 309dc3403..` lists the
-merges, and `git log --no-merges 309dc3403..` lists every commit this branch adds to upstream.
+server code, and upstream fixes picked after that base (item 7). It is the build for internal
+deployments that want current upstream model and backend support without the TurboQuant KV-cache
+and weight types. Each item is a separate branch off `309dc3403`, merged here with a merge commit,
+and lists its branch, its commits and the `main-custom` or upstream commits it came from.
+`git log --first-parent 309dc3403..` lists the merges, and `git log --no-merges 309dc3403..` lists
+every commit this branch adds to upstream.
 
 Upstream's prompt cache and slot selection moved to `tools/server/server-slot-sched.cpp`, and
 checkpoints are shared between the slot and the prompt cache by reference (upstream
@@ -108,6 +109,18 @@ weight types, `--moe-cache`, KV streaming), and the backports `backport/cuda-mmq
    without checkpoints are not affected; `0` restores the old trimming. If the disk tier cannot
    take it (no `--cache-disk`, media tokens, a LoRA config, over the `--cache-disk` limit), the
    entry is trimmed as before. Tested on CPU only so far.
+7. **Sparse flash attention decode for a q8_0 K/V cache** (`feature/cuda-q8-sparse-fa-up`:
+   `4faad42bf`; cherry-pick of upstream `9b2d8001a`,
+   [PR #33682](https://github.com/ggml-org/llama.cpp/pull/33682), merged after this branch's base) -
+   at decode, the qwen4exp sparse-attention layers attend to ~2k indexer-selected cells. CUDA ran
+   that through the sparse MMA kernel for an f16 cache only; a q8_0 cache took the dense vec kernel
+   over every cell, so decode slowed down with depth. Now only the selected rows are converted to
+   f16 and the same sparse kernel runs. CUDA files only, no `src/` or server change. Tested on nagi
+   (RTX 2070 Mobile, sm_75): `test-backend-ops -b CUDA0 -o FLASH_ATTN_EXT` 4659/4659 passed,
+   including the q8_0 sparse cases (Qwen QSA shape at kv 32768). `llama-bench` tg128, Qwen4-35B-A3B
+   UD-Q4_K_XL, `-ctk q8_0 -ctv q8_0 -fa 1 -ncmoe 99`: 14.9 -> 24.0 t/s at depth 131072, 22.5 -> 23.8
+   at 32768, 24.0 -> 22.5 at 8192, 24.5 -> 23.2 at 0. Depth 0 does not take the new path, so the
+   ~5% drop at 0 and 8192 is within this run's drift (not separated by a rerun).
 
 ## Description
 
