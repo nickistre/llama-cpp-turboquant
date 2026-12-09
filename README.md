@@ -137,20 +137,26 @@ without the TurboQuant base; see "About this branch" in its README.
    only so far.
    Branch feature, nothing upstream. The same change is on `main-upstream-custom` as
    `feature/prompt-cache-min-checkpoints-up`.
-10. **Binary images built by Gitea Actions** (`feature/ci-binaries`: `f39d73b40`) -
-   `.gitea/workflows/binaries.yaml` builds every push to this branch for CUDA (sm_75), ROCm
-   (gfx1100) and Vulkan, and pushes each build as a `FROM scratch` image
-   `gitea.house.nickistre.net/home/llama.cpp-custom:main-custom-<backend>-<sha9>`, plus the moving
-   tag `main-custom-<backend>`. The image holds only `/opt/llama`: `llama-server`, `llama-cli`,
+10. **Binary releases built by Gitea Actions** (`feature/ci-binaries`: `f39d73b40`, `6a3d5e395`,
+   `64a763f9e`) - `.gitea/workflows/binaries.yaml` builds every push to this branch for CUDA
+   (sm_75), ROCm (gfx1100) and Vulkan, and publishes the Gitea release `main-custom-<sha9>` (tag at
+   that commit) with one asset per backend, `main-custom-<backend>-<sha9>.tar.gz` plus its
+   `.sha256`. Only the newest 10 `main-custom-*` releases and their tags are kept
+   (`.gitea/scripts/release.sh`). The tarball holds `llama/`: `llama-server`, `llama-cli`,
    `llama-bench`, `llama-perplexity`, `test-backend-ops` and their `.so` files (RUNPATH `$ORIGIN`;
-   the Vulkan image also ships the LunarG SDK `libvulkan.so.1`). CPU code is built for
-   AVX2/FMA/F16C/BMI2 with `GGML_NATIVE=OFF`, the common set of the deploy hosts and CI runners,
-   so the result does not depend on the runner. Use it with
-   `COPY --from=<image> /opt/llama/ /opt/llama/`, or `podman create` + `podman cp` to get the files
-   on a host. Because `.gitea/workflows` exists, Gitea ignores the upstream `.github/workflows` on
-   this branch. The Vulkan target was built locally with podman and run on hina's iGPU:
-   `test-backend-ops -b Vulkan0 -o ADD` 99/99. The same files are on `main-upstream-custom` as
-   `feature/ci-binaries-up` (CUDA and ROCm only, static).
+   Vulkan also ships the LunarG SDK `libvulkan.so.1`). Download:
+   `https://gitea.house.nickistre.net/home/llama.cpp-custom/releases/download/main-custom-<sha9>/main-custom-<backend>-<sha9>.tar.gz`.
+   CPU code is built for AVX2/FMA/F16C/BMI2 with `GGML_NATIVE=OFF`, the common set of the deploy
+   hosts and CI runners, so the result does not depend on the runner. The toolchain (base image,
+   apt packages, Vulkan SDK) is built once into
+   `gitea.house.nickistre.net/home/llama.cpp-custom-builder:<backend>-<hash>`, keyed by the hash of
+   `.gitea/docker/builders.Dockerfile`, so the per-commit jobs do not pull the CUDA and ROCm base
+   images from Docker Hub (15-22 minutes each in the first CI run). A release is only published
+   when all three backends build. Because `.gitea/workflows` exists, Gitea ignores the upstream
+   `.github/workflows` on this branch. Tested: the Vulkan target built locally with podman, packed
+   and unpacked as CI does, `test-backend-ops -b Vulkan0 -o ADD` 99/99 on hina's iGPU; the CUDA and
+   ROCm targets compiled in CI. The same files are on `main-upstream-custom` as
+   `feature/ci-binaries-up` (CUDA and ROCm only).
 
 ## About this fork
 
