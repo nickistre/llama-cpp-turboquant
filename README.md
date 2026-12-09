@@ -96,6 +96,17 @@ weight types, `--moe-cache`, KV streaming), and the backports `backport/cuda-mmq
    the same way (`llama_state_seq_read_fp()`); before, every disk restore allocated the full
    state in RAM. The `.pcache-*` file format does not change. Without `--cache-disk` the entry
    is still skipped. Tested on CPU only so far.
+6. **Minimum checkpoints before the disk tier takes an entry** (`--cache-ram-min-checkpoints N`,
+   default `0`; `feature/prompt-cache-min-checkpoints-up`: `e577c74e7`; same change as
+   `main-custom` `3ba96749d`) - item 3 keeps an entry in RAM by dropping its oldest checkpoints,
+   down to none (log: `keeping the newest 0 of 3 checkpoints`). A recurrent or SWA state without a
+   checkpoint can only be extended, so re-sending the same or a shorter prompt re-processes it from
+   token 0, and the dropped checkpoints are gone for good when the entry later moves to disk. With
+   N set and `--cache-disk` on, an entry that would keep fewer than N checkpoints (capped at the
+   number it has; `-1` = all) is written whole to the disk tier instead (log: `..., writing it to
+   disk with all M checkpoints`). If the disk tier cannot take it (no `--cache-disk`, media tokens,
+   a LoRA config, over the `--cache-disk` limit), the entry is trimmed as before. Tested on CPU
+   only so far.
 
 ## Description
 
