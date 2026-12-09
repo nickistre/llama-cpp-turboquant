@@ -122,12 +122,15 @@ weight types, `--moe-cache`, KV streaming), and the backports `backport/cuda-mmq
    at 32768, 24.0 -> 22.5 at 8192, 24.5 -> 23.2 at 0. Depth 0 does not take the new path, so the
    ~5% drop at 0 and 8192 is within this run's drift (not separated by a rerun).
 8. **Binary releases built by Gitea Actions** (`feature/ci-binaries-up`: `9b3698d9a`, `635639af8`,
-   `03415c28d`; same files as `main-custom` `f39d73b40`, `6a3d5e395`, `64a763f9e`) -
-   `.gitea/workflows/binaries.yaml` builds every push to this branch for CUDA (sm_75) and ROCm
-   (gfx1100), and publishes the Gitea release `main-upstream-custom-<sha9>` (tag at that commit)
-   with one asset per backend, `main-upstream-custom-<backend>-<sha9>.tar.gz` plus its `.sha256`.
-   Only the newest 10 `main-upstream-custom-*` releases and their tags are kept
-   (`.gitea/scripts/release.sh`). The tarball holds `llama/`: `llama-server`, `llama-cli`,
+   `03415c28d`, `a78330d0c`; same files as `main-custom` `f39d73b40`, `6a3d5e395`, `64a763f9e`,
+   `768e380f8`) - `.gitea/workflows/binaries.yaml` builds every push to this branch for CUDA
+   (sm_75) and ROCm (gfx1100), and publishes the Gitea pre-release `main-upstream-custom-<sha9>`
+   (tag at that commit) with one asset per backend, `main-upstream-custom-<backend>-<sha9>.tar.gz`
+   plus its `.sha256`. Only the newest 10 `main-upstream-custom-*` pre-releases and their tags are
+   kept (`.gitea/scripts/release.sh`). A deployment that pins a release turns it into a full
+   release (`PATCH /releases/{id}` with `{"prerelease": false}`); full releases are never pruned or
+   replaced by a CI re-run, so the pinned tarball and its sha256 stay valid. The tarball holds
+   `llama/`: `llama-server`, `llama-cli`,
    `llama-bench`, `llama-perplexity`, `test-backend-ops`, their `.so` files (RUNPATH `$ORIGIN`) and
    `moe-cache-tune.py`. Download:
    `https://gitea.house.nickistre.net/home/llama.cpp-custom/releases/download/main-upstream-custom-<sha9>/main-upstream-custom-<backend>-<sha9>.tar.gz`.
