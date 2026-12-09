@@ -124,15 +124,17 @@ without the TurboQuant base; see "About this branch" in its README.
    Branch feature, nothing upstream. The same change is on `main-upstream-custom` as
    `feature/prompt-cache-disk-stream-up`.
 9. **Minimum checkpoints before the disk tier takes an entry** (`--cache-ram-min-checkpoints N`,
-   default `0`; `feature/prompt-cache-min-checkpoints`: `3ba96749d`) - item 6 keeps an entry in RAM
+   default `1`; `feature/prompt-cache-min-checkpoints`: `3ba96749d`, `826f9eac0`) - item 6 keeps an entry in RAM
    by dropping its oldest checkpoints, down to none (log: `keeping the newest 0 of 3 checkpoints`).
    A recurrent or SWA state without a checkpoint can only be extended, so re-sending the same or a
    shorter prompt re-processes it from token 0, and the dropped checkpoints are gone for good when
-   the entry later moves to disk. With N set and `--cache-disk` on, an entry that would keep fewer
-   than N checkpoints (capped at the number it has; `-1` = all) is written whole to the disk tier
-   instead (log: `..., writing it to disk with all M checkpoints`). If the disk tier cannot take it
-   (no `--cache-disk`, media tokens, speculative checkpoint state, over the `--cache-disk` limit),
-   the entry is trimmed as before. Tested on CPU only so far.
+   the entry later moves to disk. With `--cache-disk` on, an entry that would keep fewer than N
+   checkpoints (capped at the number it has; `-1` = all) is written whole to the disk tier
+   instead (log: `..., writing it to disk with all M checkpoints`). The default `1` only acts when
+   an entry would keep none, and models without checkpoints are not affected; `0` restores the
+   old trimming. If the disk tier cannot take it (no `--cache-disk`, media tokens, speculative
+   checkpoint state, over the `--cache-disk` limit), the entry is trimmed as before. Tested on CPU
+   only so far.
    Branch feature, nothing upstream. The same change is on `main-upstream-custom` as
    `feature/prompt-cache-min-checkpoints-up`.
 
