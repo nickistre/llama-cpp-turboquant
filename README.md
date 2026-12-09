@@ -138,11 +138,14 @@ without the TurboQuant base; see "About this branch" in its README.
    Branch feature, nothing upstream. The same change is on `main-upstream-custom` as
    `feature/prompt-cache-min-checkpoints-up`.
 10. **Binary releases built by Gitea Actions** (`feature/ci-binaries`: `f39d73b40`, `6a3d5e395`,
-   `64a763f9e`) - `.gitea/workflows/binaries.yaml` builds every push to this branch for CUDA
-   (sm_75), ROCm (gfx1100) and Vulkan, and publishes the Gitea release `main-custom-<sha9>` (tag at
-   that commit) with one asset per backend, `main-custom-<backend>-<sha9>.tar.gz` plus its
-   `.sha256`. Only the newest 10 `main-custom-*` releases and their tags are kept
-   (`.gitea/scripts/release.sh`). The tarball holds `llama/`: `llama-server`, `llama-cli`,
+   `64a763f9e`, `768e380f8`) - `.gitea/workflows/binaries.yaml` builds every push to this branch
+   for CUDA (sm_75), ROCm (gfx1100) and Vulkan, and publishes the Gitea pre-release
+   `main-custom-<sha9>` (tag at that commit) with one asset per backend,
+   `main-custom-<backend>-<sha9>.tar.gz` plus its `.sha256`. Only the newest 10 `main-custom-*`
+   pre-releases and their tags are kept (`.gitea/scripts/release.sh`). A deployment that pins a
+   release turns it into a full release (`PATCH /releases/{id}` with `{"prerelease": false}`);
+   full releases are never pruned or replaced by a CI re-run, so the pinned tarball and its
+   sha256 stay valid. The tarball holds `llama/`: `llama-server`, `llama-cli`,
    `llama-bench`, `llama-perplexity`, `test-backend-ops` and their `.so` files (RUNPATH `$ORIGIN`;
    Vulkan also ships the LunarG SDK `libvulkan.so.1`). Download:
    `https://gitea.house.nickistre.net/home/llama.cpp-custom/releases/download/main-custom-<sha9>/main-custom-<backend>-<sha9>.tar.gz`.
