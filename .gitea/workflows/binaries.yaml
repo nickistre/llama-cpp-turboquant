@@ -3,7 +3,7 @@
 # Only the newest 10 releases of the branch are kept. See .gitea/docker/binaries.Dockerfile,
 # builders.Dockerfile and .gitea/scripts/release.sh.
 # Needs the variables REGISTRY, ACTIONS_USER and the secret REGISTRY_TOKEN (builder images).
-# The workflow differs per main: main-upstream-custom has no vulkan build.
+# The workflow differs per main only in its branch filter.
 name: Build binaries
 
 on:
@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        backend: [cuda, rocm]
+        backend: [cuda, rocm, vulkan]
     steps:
       - uses: actions/checkout@v4
 
